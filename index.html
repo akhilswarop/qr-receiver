@@ -2,6 +2,12 @@
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>QR stream receiver</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#16181c">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
 <style>
 :root{color-scheme:dark;--bg:#111418;--card:#1b2026;--line:#2c343d;--fg:#e8ecf0;--dim:#9aa5b1;--ok:#3ecf8e;--warn:#f5b042;--bad:#ff6b6b;--accent:#4c9aff}
 *{box-sizing:border-box}
@@ -418,4 +424,5 @@ $('recRescan').onclick = async () => { if (lastRec) { $('recInfo').textContent =
 window.QS = { feed, state: () => ({ id: S.id, total: S.total, got: S.parts.size, done: S.done, name: S.name, crc: S.crc }), reset: resetState, blob: () => S.blob, foreign: () => ({ id: F.id, count: F.count }) };
 restoreState();
 </script>
+<script>if('serviceWorker' in navigator&&(location.protocol==='https:'||location.hostname==='localhost'))navigator.serviceWorker.register('sw.js').catch(()=>{});</script>
 </body></html>
