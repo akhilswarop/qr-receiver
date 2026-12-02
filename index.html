@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>QR stream receiver</title>
+<style>
+:root{color-scheme:dark;--bg:#111418;--card:#1b2026;--line:#2c343d;--fg:#e8ecf0;--dim:#9aa5b1;--ok:#3ecf8e;--warn:#f5b042;--bad:#ff6b6b;--accent:#4c9aff}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,sans-serif}
+body{padding:max(12px,env(safe-area-inset-top)) 14px 40px;max-width:720px;margin:0 auto}
+h1{font-size:20px;margin:6px 0 12px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+button,label.btn{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:12px 16px;font-size:16px;cursor:pointer;display:inline-block}
+button.primary{background:var(--accent);border-color:var(--accent);color:#06101f;font-weight:600}
+button.ok{background:var(--ok);border-color:var(--ok);color:#04150d;font-weight:600}
+button:disabled{opacity:.45}
+#camwrap{position:relative;background:#000;border-radius:12px;overflow:hidden;display:none}
+#cam{width:100%;max-height:60vh;object-fit:cover;display:block}
+#flash{position:absolute;inset:0;border:4px solid var(--ok);border-radius:12px;opacity:0;transition:opacity .25s;pointer-events:none}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0}
+.dim{color:var(--dim)}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(14px,1fr));gap:3px;margin-top:10px}
+#grid i{display:block;aspect-ratio:1;border-radius:3px;background:#2a323b}
+#grid i.on{background:var(--ok)}
+.bar{height:8px;background:#2a323b;border-radius:4px;overflow:hidden;margin-top:8px}
+.bar b{display:block;height:100%;width:0;background:var(--ok);transition:width .15s}
+.good{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+textarea{width:100%;min-height:90px;background:#0e1115;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:8px;font:13px monospace}
+details summary{cursor:pointer;color:var(--dim)}
+code{background:#0e1115;padding:1px 5px;border-radius:4px}
+</style></head><body>
+<h1>QR stream receiver</h1>
+
+<div class="row">
+  <button class="primary" id="startBtn">Start camera</button>
+  <button id="stopBtn" disabled>Stop</button>
+  <button id="recBtn">Record</button>
+  <button id="recStopBtn" disabled>Stop recording</button>
+  <label class="btn" for="videoFile">Scan a video file</label>
+  <input id="videoFile" type="file" accept="video/*" hidden>
+  <button id="resetBtn">Reset</button>
+</div>
+
+<div id="camwrap"><video id="cam" muted playsinline></video><div id="flash"></div></div>
+
+<div class="card" id="recCard" style="display:none">
+  <div id="recInfo"></div>
+  <div class="row"><button id="recDl" style="display:none">Download the recording</button><button id="recRescan" style="display:none">Read it again</button></div>
+</div>
+
+<div class="card" id="statusCard">
+  <div id="status">Point the camera at the looping QR codes. Frames can arrive in any order and repeats are ignored.</div>
+  <div class="bar"><b id="barfill"></b></div>
+  <div id="grid"></div>
+  <div class="dim" id="missing" style="margin-top:8px"></div>
+</div>
+
+<div class="card" id="foreignCard" style="display:none">
+  <div id="foreignMsg"></div>
+  <div class="row"><button id="switchBtn">Switch to that stream</button></div>
+</div>
+
+<div class="card" id="resultCard" style="display:none">
+  <div id="resultMsg"></div>
+  <div class="row">
+    <button class="ok" id="dlBtn">Download</button>
+    <button id="copyBtn" style="display:none">Copy text</button>
+  </div>
+  <div class="dim" id="resultInfo"></div>
+  <details id="textWrap" style="display:none"><summary>Show the text</summary><textarea id="textOut" readonly spellcheck="false"></textarea></details>
+</div>
+
+<div class="card" id="supportMsg" style="display:none"></div>
+<div class="dim" id="diag" style="font-size:13px;margin:6px 2px"></div>
+
+<details class="card">
+  <summary>Paste frames (testing)</summary>
+  <p class="dim">One frame per line, each starting with <code>QS1|</code>.</p>
+  <textarea id="pasteBox" spellcheck="false"></textarea>
+  <div class="row"><button id="pasteBtn">Feed frames</button></div>
+</details>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+
+// ---------------------------------------------------------------- stream state and protocol (QS1)
+const S = { id: null, total: 0, crc: '', name: '', parts: new Map(), done: false, blob: null, text: null };
+const F = { id: null, name: '', total: 0, crc: '', count: 0, frame: null };   // a different stream that keeps showing up
+const STORE = 'qrstream_state_v1';
+
+function safeStore(fn) { try { return fn(); } catch (e) { return null; } }
+function saveState() {
+  if (!S.id || S.done) return;
+  safeStore(() => localStorage.setItem(STORE, JSON.stringify({ id: S.id, total: S.total, crc: S.crc, name: S.name, parts: [...S.parts] })));
+}
+let saveTimer = 0;
+function saveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(saveState, 700); }
+function clearSaved() { safeStore(() => localStorage.removeItem(STORE)); }
+function restoreState() {
+  const s = safeStore(() => JSON.parse(localStorage.getItem(STORE) || 'null'));
+  if (!s || !s.id || !Array.isArray(s.parts) || !s.parts.length) return;
+  S.id = s.id; S.total = s.total; S.crc = s.crc; S.name = s.name; S.parts = new Map(s.parts);
+  render();
+  $('status').innerHTML += '<br><span class="warn">Restored your earlier scan of this stream. Tap Reset to start over.</span>';
+  if (S.parts.size === S.total) finish();
+}
+
+function resetState() {
+  S.id = null; S.total = 0; S.crc = ''; S.name = ''; S.parts = new Map(); S.done = false; S.blob = null; S.text = null;
+  F.id = null; F.count = 0; F.frame = null;
+  $('foreignCard').style.display = 'none';
+  $('resultCard').style.display = 'none';
+  $('copyBtn').style.display = 'none'; $('textWrap').style.display = 'none'; $('textOut').value = ''; $('resultInfo').textContent = '';
+  clearSaved();
+  render();
+}
+
+function parseFrame(text) {
+  const p = String(text).trim().split('|');
+  if (p.length < 7 || p[0] !== 'QS1') return null;
+  const payload = p.slice(6).join('|');
+  const index = Number(p[2]), total = Number(p[3]);
+  if (!Number.isInteger(index) || !Number.isInteger(total) || total < 1 || index < 0 || index >= total) return null;
+  if (!/^[0-9a-f]{8}$/.test(p[4]) || !/^[A-Za-z0-9_-]*$/.test(payload)) return null;
+  return { id: p[1], index, total, crc: p[4], name: p[5], payload };
+}
+
+function feed(text) {
+  const f = parseFrame(text);
+  if (!f) return 'ignored';
+  if (S.id === null) { S.id = f.id; S.total = f.total; S.crc = f.crc; S.name = f.name; }
+  if (f.id !== S.id || f.total !== S.total || f.crc !== S.crc) { noteForeign(f, text); return 'other-stream'; }
+  if (S.done || S.parts.has(f.index)) return 'duplicate';
+  S.parts.set(f.index, f.payload);
+  flash();
+  render();
+  saveSoon();
+  if (S.parts.size === S.total) finish();
+  return 'new';
+}
+
+function noteForeign(f, text) {
+  if (S.done) return;
+  if (F.id !== f.id || F.total !== f.total || F.crc !== f.crc) { F.id = f.id; F.total = f.total; F.crc = f.crc; F.name = f.name; F.count = 0; }
+  F.count++; F.frame = text;
+  if (F.count >= 5) {
+    $('foreignCard').style.display = 'block';
+    $('foreignMsg').innerHTML = '<b class="warn">Seeing a different stream:</b> ' + escapeHtml(F.name) + ' (' + F.total + ' frames). It does not match the one being collected (' + escapeHtml(S.name) + '). An old slideshow tab, or a re-made stream with other settings?';
+  }
+}
+$('switchBtn').onclick = () => { const fr = F.frame; resetState(); if (fr) feed(fr); };
+
+function b64uToBytes(s) {
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  const bin = atob(s), out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(bytes) { let c = 0xFFFFFFFF; for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 255] ^ (c >>> 8); return ((c ^ 0xFFFFFFFF) >>> 0).toString(16).padStart(8, '0'); }
+
+async function inflate(bytes) {
+  const ds = new DecompressionStream('deflate');            // zlib format
+  const stream = new Blob([bytes]).stream().pipeThrough(ds);
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function finish() {
+  const card = $('resultCard'), msg = $('resultMsg'), info = $('resultInfo');
+  card.style.display = 'block';
+  $('copyBtn').style.display = 'none'; $('textWrap').style.display = 'none'; info.textContent = '';
+  try {
+    const chunks = [];
+    for (let i = 0; i < S.total; i++) chunks.push(b64uToBytes(S.parts.get(i)));
+    let n = 0; chunks.forEach(c => n += c.length);
+    const comp = new Uint8Array(n); let o = 0; chunks.forEach(c => { comp.set(c, o); o += c.length; });
+    const raw = await inflate(comp);
+    const got = crc32(raw);
+    if (got !== S.crc) {
+      msg.innerHTML = '<b class="bad">Checksum mismatch.</b> Expected ' + S.crc + ', got ' + got + '. Do not trust this file. Tap Reset and scan again.';
+      $('dlBtn').style.display = 'none';
+      return;
+    }
+    S.done = true;
+    S.blob = new Blob([raw], { type: 'application/octet-stream' });
+    $('dlBtn').style.display = '';
+    msg.innerHTML = '<b class="good">Checksum OK.</b> ' + escapeHtml(S.name) + ' (' + fmtBytes(raw.length) + ')';
+    info.textContent = S.total + ' frames, CRC32 ' + S.crc;
+    S.text = null;
+    if (!/\.(zip|gz|png|jpe?g|gif|pdf|exe|bin)$/i.test(S.name)) {            // any valid UTF-8 counts as text
+      try { S.text = new TextDecoder('utf-8', { fatal: true }).decode(raw); } catch (e) { S.text = null; }
+    }
+    if (S.text !== null) {
+      $('copyBtn').style.display = '';
+      $('textOut').value = S.text; $('textWrap').style.display = '';
+    }
+    if (navigator.vibrate) navigator.vibrate([60, 40, 60]);
+    clearSaved();
+    render();
+    stopCamera();
+  } catch (e) {
+    msg.innerHTML = '<b class="bad">Could not rebuild the file:</b> ' + escapeHtml(String(e)) + '. Tap Reset and scan again.';
+    $('dlBtn').style.display = 'none';
+  }
+}
+
+function escapeHtml(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+function fmtBytes(n) { return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(2) + ' MB'; }
+
+// ---------------------------------------------------------------- UI
+function render() {
+  const got = S.parts.size, total = S.total;
+  if (!total) { $('status').textContent = 'Point the camera at the looping QR codes. Frames can arrive in any order and repeats are ignored.'; $('barfill').style.width = '0'; $('grid').innerHTML = ''; $('missing').textContent = ''; return; }
+  $('status').innerHTML = '<b>' + escapeHtml(S.name) + '</b><br>Frames ' + got + ' / ' + total + (S.done ? ' <span class="good">complete</span>' : '');
+  $('barfill').style.width = (100 * got / total) + '%';
+  if ($('grid').children.length !== total) { $('grid').innerHTML = '<i></i>'.repeat(total); }
+  const cells = $('grid').children;
+  for (let i = 0; i < total; i++) cells[i].className = S.parts.has(i) ? 'on' : '';
+  const missing = []; for (let i = 0; i < total; i++) if (!S.parts.has(i)) missing.push(i + 1);
+  $('missing').innerHTML = missing.length && got > 0
+    ? 'Still waiting for frame' + (missing.length > 1 ? 's' : '') + ': <b>' + missing.slice(0, 40).join(', ') + '</b>' + (missing.length > 40 ? ' and ' + (missing.length - 40) + ' more' : '') +
+      '<br><span class="dim">On the sending screen you can type these numbers in the "Show only frames" box to loop just them.</span>'
+    : '';
+}
+let flashT = 0;
+function flash() { const f = $('flash'); f.style.opacity = 1; clearTimeout(flashT); flashT = setTimeout(() => f.style.opacity = 0, 120); if (navigator.vibrate) navigator.vibrate(8); }
+
+$('dlBtn').onclick = () => { if (!S.blob) return; const a = document.createElement('a'); a.href = URL.createObjectURL(S.blob); a.download = S.name || 'file.bin'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 30000); };
+$('copyBtn').onclick = async () => {
+  let ok = false;
+  try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(S.text); ok = true; } } catch (e) { ok = false; }
+  if (!ok) {                                                       // older/insecure pages: select the text box and use the legacy command
+    const t = $('textOut'); $('textWrap').open = true; t.focus(); t.select();
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+  }
+  $('copyBtn').textContent = ok ? 'Copied' : 'Select the text and copy it';
+  setTimeout(() => $('copyBtn').textContent = 'Copy text', 2500);
+};
+$('resetBtn').onclick = resetState;
+$('pasteBtn').onclick = () => { $('pasteBox').value.split(/\r?\n/).forEach(l => { if (l.trim()) feed(l); }); };
+
+// ---------------------------------------------------------------- reading QR codes from a video frame
+const hasBD = 'BarcodeDetector' in window;
+let detector = null, detectorTried = false;
+async function getDetector() {
+  if (detector) return detector;
+  if (detectorTried || !hasBD) return null;
+  detectorTried = true;
+  try {
+    const fmts = await BarcodeDetector.getSupportedFormats();
+    if (fmts && fmts.indexOf('qr_code') === -1) return null;     // present but cannot read QR (e.g. no Play services)
+    detector = new BarcodeDetector({ formats: ['qr_code'] });
+  } catch (e) { detector = null; }
+  return detector;
+}
+const work = document.createElement('canvas'); const wctx = work.getContext('2d', { willReadFrequently: true });
+async function readCodes(video) {
+  const d = await getDetector();
+  if (d) { try { return (await d.detect(video)).map(b => b.rawValue); } catch (e) { return []; } }
+  if (window.jsQR) {                                              // optional fallback if jsQR is pasted into this file
+    const w = video.videoWidth, h = video.videoHeight; if (!w) return [];
+    work.width = w; work.height = h; wctx.drawImage(video, 0, 0, w, h);
+    const r = window.jsQR(wctx.getImageData(0, 0, w, h).data, w, h, { inversionAttempts: 'dontInvert' });
+    return r ? [r.data] : [];
+  }
+  return [];
+}
+function showSupport(html) { const m = $('supportMsg'); m.style.display = 'block'; m.innerHTML = html; }
+async function checkDecoder() {
+  if (await getDetector() || window.jsQR) return true;
+  if (!window.isSecureContext) {
+    showSupport('<b class="warn">Chrome treats this page as not secure, so it hides its QR reader and the camera.</b> The address bar shows a warning symbol. Fix: in Chrome open <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>, add <code>' + escapeHtml(location.origin) + '</code> (exactly, no slash after it), set it to Enabled, tap Relaunch, then open this page again. Or open the page from an https address.');
+  } else if (!hasBD) {
+    showSupport('<b class="warn">This browser has no QR reader built in.</b> Use Chrome on Android with Google Play services.');
+  } else {
+    showSupport('<b class="warn">The QR reader in this browser cannot read QR codes</b> (it may need Google Play services to finish installing). Try again in a minute, or scan a video file.');
+  }
+  return false;
+}
+checkDecoder();
+$('diag').textContent = 'Page address: ' + location.origin + ' | secure page: ' + (window.isSecureContext ? 'yes' : 'NO') + ' | QR reader: ' + (hasBD ? 'present' : 'missing') + ' | camera API: ' + (navigator.mediaDevices && navigator.mediaDevices.getUserMedia ? 'present' : 'missing');
+
+// ---------------------------------------------------------------- live camera
+let stream = null, loopOn = false, wakeLock = null, starting = false;
+async function takeWakeLock() { try { if (navigator.wakeLock && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); } } catch (e) { /* ignore */ } }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && loopOn) takeWakeLock(); });
+async function startCamera() {
+  if (starting || loopOn) return;
+  starting = true; $('startBtn').disabled = true;
+  try {
+    if (!(await checkDecoder())) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.isSecureContext) {
+      showSupport('<b class="warn">The camera is blocked on this kind of page.</b> Browsers only allow it on https or localhost, not on a file saved to the phone. Open this page from an https address (see the README), or film the screen with the normal camera app and use <b>Scan a video file</b>.');
+      return;
+    }
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+    } catch (e) {
+      showSupport('<b class="bad">Camera blocked or unavailable:</b> ' + escapeHtml(e.name || String(e)) + '. Allow camera access for this page in the browser settings and try again.');
+      return;
+    }
+    const track = stream.getVideoTracks()[0];
+    try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) { /* not supported */ }
+    const v = $('cam'); v.srcObject = stream; await v.play();
+    $('camwrap').style.display = 'block'; $('stopBtn').disabled = false;
+    await takeWakeLock();
+    loopOn = true; scanLoop();
+  } finally {
+    starting = false;
+    if (!loopOn) $('startBtn').disabled = false;
+  }
+}
+async function scanLoop() {
+  const v = $('cam');
+  while (loopOn) {
+    if (v.readyState >= 2) { const codes = await readCodes(v); codes.forEach(feed); }
+    await new Promise(r => setTimeout(r, 60));
+  }
+}
+function stopCamera() {
+  loopOn = false;
+  if (rec && rec.state !== 'inactive') { try { rec.stop(); } catch (e) { /* ignore */ } }
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  if (wakeLock) { try { wakeLock.release(); } catch (e) { /* ignore */ } wakeLock = null; }
+  $('cam').srcObject = null; $('camwrap').style.display = 'none'; $('startBtn').disabled = false; $('stopBtn').disabled = true;
+}
+$('startBtn').onclick = startCamera;
+$('stopBtn').onclick = stopCamera;
+
+// ---------------------------------------------------------------- scan a recorded video (a picked file or our own recording)
+async function scanVideoBlob(blob, secsHint) {
+  if (!(await checkDecoder())) return false;
+  const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.preload = 'auto';
+  const url = URL.createObjectURL(blob); v.src = url;
+  $('status').textContent = 'Reading the video...';
+  const loaded = await new Promise(res => { v.onloadeddata = () => res(true); v.onerror = () => res(false); setTimeout(() => res(false), 20000); });
+  if (!loaded) { $('status').textContent = 'Cannot read this video file.'; URL.revokeObjectURL(url); return false; }
+  let busy = false, finished = false;
+  const step = async () => { if (busy || finished) return; busy = true; try { (await readCodes(v)).forEach(feed); } finally { busy = false; } };
+  let timer = null;
+  const known = isFinite(v.duration) && v.duration > 0;          // a MediaRecorder file has no length until it is played
+  const limitMs = ((known ? v.duration : (secsHint || 60)) * 2 + 20) * 1000;
+  const end = new Promise(res => {
+    const stop = () => res();
+    v.onended = stop; v.onerror = stop;
+    v.onpause = () => { if (v.ended || (known && v.currentTime >= v.duration - 0.05)) res(); };
+    setTimeout(stop, limitMs);                                    // never hang
+  });
+  v.playbackRate = 0.5;                                           // slow playback gives the detector time per frame
+  if ('requestVideoFrameCallback' in v) {
+    const loop = async () => { if (finished) return; await step(); v.requestVideoFrameCallback(loop); };
+    v.requestVideoFrameCallback(loop);
+  } else { timer = setInterval(step, 70); }
+  try { await v.play(); } catch (err) { $('status').textContent = 'The browser refused to play the video. Tap the button again.'; finished = true; clearInterval(timer); URL.revokeObjectURL(url); return false; }
+  await end;
+  finished = true; clearInterval(timer);
+  URL.revokeObjectURL(url);
+  if (!S.done) { render(); $('missing').innerHTML += '<br>The video ended before all frames were seen. Record or scan another pass: frames add up.'; }
+  return true;
+}
+$('videoFile').onchange = async e => {
+  const file = e.target.files[0]; e.target.value = ''; if (!file) return;
+  await scanVideoBlob(file);
+};
+
+// ---------------------------------------------------------------- record from the page, then read the recording
+let rec = null, recChunks = [], recTimer = 0, recStart = 0, lastRec = null;
+function pickMime() {
+  const c = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
+  for (const m of c) { try { if (MediaRecorder.isTypeSupported(m)) return m; } catch (e) { /* ignore */ } }
+  return '';
+}
+function stampName(ext) { const d = new Date(), p = n => String(n).padStart(2, '0'); return 'qrstream-recording-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.' + ext; }
+async function startRecording() {
+  if (rec) return;
+  $('recCard').style.display = 'block';
+  if (!window.MediaRecorder) { $('recInfo').innerHTML = '<span class="bad">This browser cannot record video.</span> Use Chrome on Android.'; return; }
+  if (!loopOn) { await startCamera(); if (!loopOn) return; }
+  const mime = pickMime();
+  try { rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 8000000 } : { videoBitsPerSecond: 8000000 }); }
+  catch (e) { try { rec = new MediaRecorder(stream); } catch (e2) { rec = null; $('recInfo').innerHTML = '<span class="bad">Could not start recording:</span> ' + escapeHtml(String(e2)); return; } }
+  recChunks = [];
+  rec.ondataavailable = e => { if (e.data && e.data.size) recChunks.push(e.data); };
+  rec.onstop = onRecStopped;
+  rec.start(1000);
+  recStart = Date.now();
+  $('recBtn').disabled = true; $('recStopBtn').disabled = false; $('recDl').style.display = 'none'; $('recRescan').style.display = 'none';
+  recTimer = setInterval(() => {
+    const secs = Math.round((Date.now() - recStart) / 1000);
+    $('recInfo').innerHTML = '<b class="bad">Recording ' + secs + ' s</b> - keep the phone steady on the looping codes. Stop after two or three full passes (it stops by itself at 90 s). Frames are also read live.';
+    if (secs >= 90) stopRecording();
+  }, 500);
+}
+function stopRecording() { if (rec && rec.state !== 'inactive') rec.stop(); }
+async function onRecStopped() {
+  clearInterval(recTimer);
+  const secs = (Date.now() - recStart) / 1000, type = (rec && rec.mimeType) || 'video/webm';
+  rec = null;
+  $('recBtn').disabled = false; $('recStopBtn').disabled = true;
+  const blob = new Blob(recChunks, { type }); recChunks = [];
+  lastRec = { blob, secs, name: stampName(type.indexOf('mp4') >= 0 ? 'mp4' : 'webm') };
+  if (loopOn) stopCamera();
+  $('recDl').style.display = ''; $('recRescan').style.display = '';
+  $('recInfo').textContent = 'Recorded ' + secs.toFixed(0) + ' s (' + fmtBytes(blob.size) + ').' + (S.done ? '' : ' Reading it now...');
+  if (!S.done) {
+    await scanVideoBlob(blob, secs);
+    $('recInfo').textContent = 'Recorded ' + secs.toFixed(0) + ' s (' + fmtBytes(blob.size) + '). ' + (S.done ? 'All frames found.' : 'Not every frame was found yet: record another pass, or download the recording to decode it on the PC.');
+  }
+}
+$('recBtn').onclick = startRecording;
+$('recStopBtn').onclick = stopRecording;
+$('recDl').onclick = () => { if (!lastRec) return; const a = document.createElement('a'); a.href = URL.createObjectURL(lastRec.blob); a.download = lastRec.name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); };
+$('recRescan').onclick = async () => { if (lastRec) { $('recInfo').textContent = 'Reading the recording again...'; await scanVideoBlob(lastRec.blob, lastRec.secs); $('recInfo').textContent = S.done ? 'All frames found.' : 'Still missing some frames. Record another pass, or download the recording to decode it on the PC.'; } };
+
+// hook for testing
+window.QS = { feed, state: () => ({ id: S.id, total: S.total, got: S.parts.size, done: S.done, name: S.name, crc: S.crc }), reset: resetState, blob: () => S.blob, foreign: () => ({ id: F.id, count: F.count }) };
+restoreState();
+</script>
+</body></html>
