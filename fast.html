@@ -106,7 +106,7 @@ body[data-mode=done] #copyBtn{display:inline-flex}
 </style></head><body data-mode="idle">
 <header>
   <img src="icon-192.png" alt="">
-  <h1>QR stream receiver <small style="font-size:.55em;opacity:.7">fast (experimental): grids, LZMA</small></h1>
+  <h1>QR stream receiver <small style="font-size:.55em;opacity:.7">fast (experimental): grids, LZMA<span id="rgbTag"></span></small></h1>
   <button class="icon" id="moreBtn" aria-label="More" title="More"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="19" cy="12" r="1.4" fill="currentColor"/></svg></button>
 </header>
 
@@ -606,8 +606,31 @@ async function getDetector() {
   return detector;
 }
 const work = document.createElement('canvas'); const wctx = work.getContext('2d', { willReadFrequently: true });
+// experimental colour layers (qr_send_fast.py --rgb): open this page as fast.html?rgb=1. Each colour channel of the
+// camera frame is stretched to full contrast and handed to the detector as a grey image, so a code drawn in the red
+// channel is read from the red channel, and so on. A normal black-and-white code is read in all three.
+const RGB_MODE = new URLSearchParams(location.search).has('rgb');
+const chanCanvas = document.createElement('canvas'); const cctx = chanCanvas.getContext('2d', { willReadFrequently: true });
+async function readChannels(d, video) {
+  const w = video.videoWidth || video.width, h = video.videoHeight || video.height; if (!w || !h) return [];
+  chanCanvas.width = w; chanCanvas.height = h; cctx.drawImage(video, 0, 0, w, h);
+  const src = cctx.getImageData(0, 0, w, h).data, n = w * h, found = new Set();
+  for (let ch = 0; ch < 3; ch++) {
+    let lo = 255, hi = 0;
+    for (let i = ch; i < src.length; i += 4 * 97) { const v = src[i]; if (v < lo) lo = v; if (v > hi) hi = v; }
+    const scale = 255 / Math.max(16, hi - lo);
+    const img = new ImageData(w, h), o = img.data;
+    for (let p = 0, i = ch; p < n; p++, i += 4) {
+      let v = (src[i] - lo) * scale; v = v < 0 ? 0 : v > 255 ? 255 : v;
+      const q = p * 4; o[q] = o[q + 1] = o[q + 2] = v; o[q + 3] = 255;
+    }
+    try { (await d.detect(img)).forEach(b => found.add(b.rawValue)); } catch (e) { /* ignore */ }
+  }
+  return [...found];
+}
 async function readCodes(video) {
   const d = await getDetector();
+  if (d && RGB_MODE) return readChannels(d, video);
   if (d) { try { return (await d.detect(video)).map(b => b.rawValue); } catch (e) { return []; } }
   if (window.jsQR) {                                              // optional fallback if jsQR is pasted into this file
     const w = video.videoWidth, h = video.videoHeight; if (!w) return [];
@@ -630,6 +653,7 @@ async function checkDecoder() {
   return false;
 }
 checkDecoder();
+if (RGB_MODE) $('rgbTag').textContent = ', colour layers ON';
 $('diag').textContent = location.origin + ' | secure page: ' + (window.isSecureContext ? 'yes' : 'NO') + ' | QR reader: ' + (hasBD ? 'present' : 'missing') + ' | camera API: ' + (navigator.mediaDevices && navigator.mediaDevices.getUserMedia ? 'present' : 'missing');
 
 // ---------------------------------------------------------------- live camera
