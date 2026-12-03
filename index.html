@@ -74,6 +74,9 @@ body[data-mode=done] #statusCard,body[data-mode=fail] #statusCard{display:none}
 #note:empty{display:none}
 #recCard,#foreignCard,#supportMsg{display:none}
 #supportMsg{border-color:var(--warn)}
+#pcMsg{display:none;border-color:var(--ok)}
+#pcSend{margin-top:10px;font-size:14px}
+#pcSend:empty{display:none}
 #foreignCard{position:fixed;z-index:6;left:16px;right:16px;bottom:calc(var(--dock) + 24px + env(safe-area-inset-bottom));max-width:608px;margin:0 auto;border-color:var(--warn);box-shadow:0 8px 24px rgba(0,0,0,.5)}
 #foreignCard .row{margin-top:12px}
 .row{display:flex;gap:8px}
@@ -108,6 +111,7 @@ body[data-mode=done] #copyBtn{display:inline-flex}
 </header>
 
 <div class="card" id="supportMsg"></div>
+<div class="card small" id="pcMsg"></div>
 
 <div class="card" id="howto">
   <svg viewBox="0 0 24 24"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3.2"/></svg>
@@ -119,6 +123,7 @@ body[data-mode=done] #copyBtn{display:inline-flex}
   <div id="resultMsg"></div>
   <div class="dim small" id="resultInfo"></div>
   <details id="textWrap" style="display:none"><summary>Show the text</summary><textarea id="textOut" readonly spellcheck="false"></textarea></details>
+  <div id="pcSend"></div>
   <button class="quiet" id="doneAgain" style="margin-top:8px">Scan another</button>
 </div>
 
@@ -152,6 +157,9 @@ body[data-mode=done] #copyBtn{display:inline-flex}
     <button id="resetBtn">Reset</button>
   </div>
   <input id="videoFile" type="file" accept="video/*" hidden>
+  <div style="margin-top:16px"><b>PC inbox</b></div>
+  <div class="dim small" id="pcStatus"></div>
+  <div class="row"><button id="pcSendBtn">Send the last file to the PC</button><button id="pcForget">Forget the PC</button></div>
   <div class="dim small" style="margin-top:12px">To repeat missing frames, type the numbers from "Copy list" into "Show only frames" on the sending screen.</div>
   <div class="dim small" id="diag" style="margin-top:12px"></div>
   <details style="margin-top:12px"><summary>Paste frames (testing)</summary>
@@ -211,7 +219,7 @@ function resetState() {
   S.v = 1; S.clen = 0; S.chunk = 0; S.rows = new Map(); S.seen = new Set(); S.frames = [];
   F.id = null; F.count = 0; F.frame = null; failed = false; $('note').innerHTML = '';
   $('foreignCard').style.display = 'none';
-  $('copyBtn').style.display = 'none'; $('textWrap').style.display = 'none'; $('textOut').value = ''; $('resultInfo').textContent = '';
+  $('copyBtn').style.display = 'none'; $('textWrap').style.display = 'none'; $('textOut').value = ''; $('resultInfo').textContent = ''; $('pcSend').innerHTML = '';
   clearSaved();
   render();
   setMode();
@@ -228,6 +236,7 @@ function parseFrame(text) {
 }
 
 function feed(text) {
+  if (String(text).trim().startsWith('QSPAIR|')) { pcPair(text); return 'pair'; }
   if (String(text).trim().startsWith('QS2|')) return feed2(text);
   const f = parseFrame(text);
   if (!f) return 'ignored';
@@ -380,6 +389,8 @@ async function finish() {
       $('textOut').value = S.text; $('textWrap').style.display = '';
     }
     if (navigator.vibrate && !restoring) navigator.vibrate([60, 40, 60]);
+    $('pcSend').innerHTML = ''; pcShowStatus();
+    if (pcGet() && !restoring) sendToPc();
     clearSaved();
     render();
     stopCamera();
@@ -642,6 +653,55 @@ $('recBtn').onclick = startRecording;
 $('recStopBtn').onclick = stopRecording;
 $('recDl').onclick = () => { if (!lastRec) return; const a = document.createElement('a'); a.href = URL.createObjectURL(lastRec.blob); a.download = lastRec.name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); };
 $('recRescan').onclick = async () => { if (lastRec) { $('recInfo').textContent = 'Reading the recording again...'; await scanVideoBlob(lastRec.blob, lastRec.secs); $('recInfo').textContent = S.done ? 'All frames found.' : 'Still missing some frames. Record another pass, or download the recording to decode it on the PC.'; } };
+
+// ---------------------------------------------------------------- PC inbox (qr_inbox.py on the user's PC, over Tailscale)
+// Pair once: qr_inbox.py --pair shows a code "QSPAIR|<https address>|<token>"; scanning it stores both here.
+// After that every file that passes the checksum is sent to the PC automatically.
+const PC_KEY = 'qrstream_pc_v1';
+function pcGet() { return safeStore(() => JSON.parse(localStorage.getItem(PC_KEY) || 'null')); }
+function pcShowStatus() {
+  const pc = pcGet();
+  $('pcStatus').textContent = pc ? 'Paired with ' + pc.url + '. Received files are sent there automatically.' : 'Not paired. On the PC run: python qr_inbox.py --pair, then Scan its code.';
+  $('pcSendBtn').disabled = !pc || !S.blob; $('pcForget').disabled = !pc;
+}
+function pcMessage(html, good) { const m = $('pcMsg'); m.innerHTML = html; m.style.display = 'block'; m.style.borderColor = good ? 'var(--ok)' : 'var(--bad)'; }
+async function pcPair(text) {
+  const p = String(text).trim().split('|');
+  if (p.length !== 3 || !/^https:\/\/[^\s|]+$|^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(p[1]) || p[2].length < 16) return 'ignored';
+  const pc = { url: p[1].replace(/\/+$/, ''), token: p[2] };
+  const old = pcGet();
+  if (old && old.url === pc.url && old.token === pc.token) return 'duplicate';
+  safeStore(() => localStorage.setItem(PC_KEY, JSON.stringify(pc)));
+  if (loopOn) stopCamera();
+  pcShowStatus();
+  pcMessage('Pairing with ' + escapeHtml(pc.url) + '...', true);
+  try {
+    const r = await fetch(pc.url + '/ping', { headers: { 'X-QS-Token': pc.token } });
+    if (!r.ok) throw new Error('the PC answered ' + r.status);
+    pcMessage('<b class="good">\u2713 Paired with your PC.</b> Received files will be saved there automatically.', true);
+  } catch (e) {
+    pcMessage('<b class="bad">Saved the pairing, but the PC did not answer:</b> ' + escapeHtml(String(e.message || e)) + '. Is qr_inbox.py running, Tailscale on (phone and PC), and tailscale serve set up?', false);
+  }
+  return 'pair';
+}
+async function sendToPc() {
+  const pc = pcGet(), line = $('pcSend');
+  if (!pc || !S.blob || !S.done) return;
+  line.innerHTML = '<span class="dim">Sending to the PC...</span>';
+  try {
+    const r = await fetch(pc.url + '/upload', { method: 'POST', body: S.blob,
+      headers: { 'X-QS-Token': pc.token, 'X-QS-Name': encodeURIComponent(S.name || 'file.bin'), 'X-QS-CRC': S.crc } });
+    let j = {}; try { j = await r.json(); } catch (e) { /* not json */ }
+    if (!r.ok) throw new Error(j.error || ('the PC answered ' + r.status));
+    line.innerHTML = '<span class="good">\u2713 Saved on the PC</span> <span class="dim">(' + escapeHtml(j.id || '') + ')</span>';
+  } catch (e) {
+    line.innerHTML = '<span class="bad">Not sent to the PC:</span> ' + escapeHtml(String(e.message || e)) + ' <button class="quiet" id="pcRetry">Retry</button>';
+    $('pcRetry').onclick = sendToPc;
+  }
+}
+$('pcSendBtn').onclick = () => { $('more').hidden = true; sendToPc(); };
+$('pcForget').onclick = () => { safeStore(() => localStorage.removeItem(PC_KEY)); pcShowStatus(); $('pcMsg').style.display = 'none'; };
+pcShowStatus();
 
 // hook for testing
 window.QS = { feed, state: () => ({ v: S.v, id: S.id, total: S.total, got: S.v === 2 ? S.rows.size : S.parts.size, done: S.done, name: S.name, crc: S.crc }), reset: resetState, blob: () => S.blob, foreign: () => ({ id: F.id, count: F.count }) };
