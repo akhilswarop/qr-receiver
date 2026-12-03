@@ -176,7 +176,8 @@ body[data-mode=done] #copyBtn{display:inline-flex}
 const $ = id => document.getElementById(id);
 
 // ---------------------------------------------------------------- stream state and protocol (QS1)
-const S = { id: null, total: 0, crc: '', name: '', parts: new Map(), done: false, blob: null, text: null };
+const S = { v: 1, id: null, total: 0, crc: '', name: '', parts: new Map(), done: false, blob: null, text: null,
+            clen: 0, chunk: 0, rows: new Map(), seen: new Set(), frames: [] };   // rows/seen/frames: fountain (QS2) streams
 const F = { id: null, name: '', total: 0, crc: '', count: 0, frame: null };   // a different stream that keeps showing up
 const STORE = 'qrstream_state_v1';
 let failed = false;
@@ -185,13 +186,19 @@ function setMode() { document.body.dataset.mode = rec ? 'rec' : loopOn ? 'scan' 
 function safeStore(fn) { try { return fn(); } catch (e) { return null; } }
 function saveState() {
   if (!S.id || S.done) return;
-  safeStore(() => localStorage.setItem(STORE, JSON.stringify({ id: S.id, total: S.total, crc: S.crc, name: S.name, parts: [...S.parts] })));
+  if (S.v === 2) safeStore(() => localStorage.setItem(STORE, JSON.stringify({ v: 2, frames: S.frames })));
+  else safeStore(() => localStorage.setItem(STORE, JSON.stringify({ id: S.id, total: S.total, crc: S.crc, name: S.name, parts: [...S.parts] })));
 }
 let saveTimer = 0;
 function saveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(saveState, 700); }
 function clearSaved() { safeStore(() => localStorage.removeItem(STORE)); }
 function restoreState() {
   const s = safeStore(() => JSON.parse(localStorage.getItem(STORE) || 'null'));
+  if (s && s.v === 2 && Array.isArray(s.frames) && s.frames.length) {
+    restoring = true; s.frames.forEach(feed); restoring = false;
+    if (S.id) $('note').innerHTML = '<span class="warn">Restored your earlier scan of this stream. Use the menu, then Reset, to start over.</span>';
+    return;
+  }
   if (!s || !s.id || !Array.isArray(s.parts) || !s.parts.length) return;
   S.id = s.id; S.total = s.total; S.crc = s.crc; S.name = s.name; S.parts = new Map(s.parts);
   render();
@@ -201,6 +208,7 @@ function restoreState() {
 
 function resetState() {
   S.id = null; S.total = 0; S.crc = ''; S.name = ''; S.parts = new Map(); S.done = false; S.blob = null; S.text = null;
+  S.v = 1; S.clen = 0; S.chunk = 0; S.rows = new Map(); S.seen = new Set(); S.frames = [];
   F.id = null; F.count = 0; F.frame = null; failed = false; $('note').innerHTML = '';
   $('foreignCard').style.display = 'none';
   $('copyBtn').style.display = 'none'; $('textWrap').style.display = 'none'; $('textOut').value = ''; $('resultInfo').textContent = '';
@@ -220,10 +228,11 @@ function parseFrame(text) {
 }
 
 function feed(text) {
+  if (String(text).trim().startsWith('QS2|')) return feed2(text);
   const f = parseFrame(text);
   if (!f) return 'ignored';
-  if (S.id === null) { S.id = f.id; S.total = f.total; S.crc = f.crc; S.name = f.name; }
-  if (f.id !== S.id || f.total !== S.total || f.crc !== S.crc) { noteForeign(f, text); return 'other-stream'; }
+  if (S.id === null) { S.v = 1; S.id = f.id; S.total = f.total; S.crc = f.crc; S.name = f.name; }
+  if (S.v !== 1 || f.id !== S.id || f.total !== S.total || f.crc !== S.crc) { noteForeign(f, text); return 'other-stream'; }
   if (S.done || S.parts.has(f.index)) return 'duplicate';
   S.parts.set(f.index, f.payload);
   flash();
@@ -231,6 +240,83 @@ function feed(text) {
   saveSoon();
   if (S.parts.size === S.total) finish();
   return 'new';
+}
+
+// ---------------------------------------------------------------- fountain-coded streams (QS2)
+// QS2|id|K|compressed length|crc32|name|seed|degree|payload. Degree 0: the payload is piece <seed>.
+// Degree d: the XOR of d different pieces picked by mulberry32(seed) (next() % K, repeats skipped) - the same rule
+// as qr_send.py. Each new frame is reduced against the rows kept so far (Gaussian elimination over GF(2));
+// once K independent rows are in, the pieces are solved. Any K or so different frames are enough.
+let restoring = false;
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return (t ^ (t >>> 14)) >>> 0;
+  };
+}
+function fountainIndices(seed, d, k) {
+  if (d === 0) return [seed];
+  const rnd = mulberry32(seed), out = [], used = new Set();
+  while (out.length < d) { const i = rnd() % k; if (!used.has(i)) { used.add(i); out.push(i); } }
+  return out;
+}
+function parseFrame2(text) {
+  const p = String(text).trim().split('|');
+  if (p.length < 9 || p[0] !== 'QS2') return null;
+  const k = Number(p[2]), clen = Number(p[3]), seed = Number(p[6]), d = Number(p[7]), payload = p.slice(8).join('|');
+  if (![k, clen, seed, d].every(Number.isInteger) || k < 1 || clen < 0 || d < 0 || d > k || (d === 0 && (seed < 0 || seed >= k))) return null;
+  if (!/^[0-9a-f]{8}$/.test(p[4]) || !/^[A-Za-z0-9_-]*$/.test(payload)) return null;
+  return { id: p[1], total: k, clen, crc: p[4], name: p[5], seed, d, payload };
+}
+function lowestBit(mask) {
+  for (let w = 0; w < mask.length; w++) { const x = mask[w]; if (x) return w * 32 + (31 - Math.clz32(x & -x)); }
+  return -1;
+}
+function feed2(text) {
+  const f = parseFrame2(text);
+  if (!f) return 'ignored';
+  if (S.id === null) { S.v = 2; S.id = f.id; S.total = f.total; S.crc = f.crc; S.name = f.name; S.clen = f.clen; }
+  if (S.v !== 2 || f.id !== S.id || f.total !== S.total || f.crc !== S.crc) { noteForeign(f, text); return 'other-stream'; }
+  const key = f.seed + ':' + f.d;
+  if (S.done || S.seen.has(key)) return 'duplicate';
+  S.seen.add(key);
+  const data = b64uToBytes(f.payload);
+  if (!S.chunk) S.chunk = data.length;
+  if (data.length !== S.chunk) return 'ignored';
+  const mask = new Uint32Array(Math.ceil(S.total / 32));
+  fountainIndices(f.seed, f.d, S.total).forEach(i => { mask[i >>> 5] |= (1 << (i & 31)); });
+  const val = data;
+  for (;;) {
+    const low = lowestBit(mask);
+    if (low < 0) return 'duplicate';                      // adds nothing new
+    const row = S.rows.get(low);
+    if (!row) { S.rows.set(low, { mask, val }); break; }
+    for (let w = 0; w < mask.length; w++) mask[w] ^= row.mask[w];
+    for (let b = 0; b < val.length; b++) val[b] ^= row.val[b];
+  }
+  S.frames.push(String(text).trim());
+  if (!restoring) flash();
+  render();
+  saveSoon();
+  if (S.rows.size === S.total) finish();
+  return 'new';
+}
+function solve2() {                                        // every other piece in a row is higher: solve from the top down
+  const k = S.total, value = new Array(k);
+  for (let low = k - 1; low >= 0; low--) {
+    const row = S.rows.get(low), v = row.val.slice();
+    for (let w = 0; w < row.mask.length; w++) {
+      let x = row.mask[w];
+      while (x) { const bit = 31 - Math.clz32(x & -x); x &= x - 1; const j = w * 32 + bit; if (j !== low) { const o = value[j]; for (let b = 0; b < v.length; b++) v[b] ^= o[b]; } }
+    }
+    value[low] = v;
+  }
+  const comp = new Uint8Array(k * S.chunk);
+  value.forEach((v, i) => comp.set(v, i * S.chunk));
+  return comp.slice(0, S.clen);
 }
 
 function noteForeign(f, text) {
@@ -265,10 +351,14 @@ async function finish() {
   const card = $('resultCard'), msg = $('resultMsg'), info = $('resultInfo');
   $('copyBtn').style.display = 'none'; $('textWrap').style.display = 'none'; info.textContent = ''; failed = false;
   try {
-    const chunks = [];
-    for (let i = 0; i < S.total; i++) chunks.push(b64uToBytes(S.parts.get(i)));
-    let n = 0; chunks.forEach(c => n += c.length);
-    const comp = new Uint8Array(n); let o = 0; chunks.forEach(c => { comp.set(c, o); o += c.length; });
+    let comp;
+    if (S.v === 2) comp = solve2();
+    else {
+      const chunks = [];
+      for (let i = 0; i < S.total; i++) chunks.push(b64uToBytes(S.parts.get(i)));
+      let n = 0; chunks.forEach(c => n += c.length);
+      comp = new Uint8Array(n); let o = 0; chunks.forEach(c => { comp.set(c, o); o += c.length; });
+    }
     const raw = await inflate(comp);
     const got = crc32(raw);
     if (got !== S.crc) {
@@ -289,7 +379,7 @@ async function finish() {
       $('copyBtn').style.display = '';
       $('textOut').value = S.text; $('textWrap').style.display = '';
     }
-    if (navigator.vibrate) navigator.vibrate([60, 40, 60]);
+    if (navigator.vibrate && !restoring) navigator.vibrate([60, 40, 60]);
     clearSaved();
     render();
     stopCamera();
@@ -320,6 +410,16 @@ function render() {
   if (!total) { card.classList.remove('has'); $('status').textContent = ''; $('count').innerHTML = ''; $('barfill').style.width = '0'; $('grid').innerHTML = ''; $('grid').dataset.total = ''; $('missingRow').style.display = 'none'; return; }
   card.classList.add('has');
   $('status').textContent = S.name;
+  if (S.v === 2) {
+    const got2 = S.rows.size;
+    $('count').innerHTML = got2 + '<small> / ' + total + '</small>';
+    $('barfill').style.width = (100 * got2 / total) + '%';
+    $('grid').style.display = 'none'; $('missingBtns').style.display = 'none';
+    $('missingRow').style.display = S.done ? 'none' : 'block';
+    $('missingText').innerHTML = 'Fountain stream: any frames work. About <b>' + (total - got2) + '</b> more needed.';
+    return;
+  }
+  $('grid').style.display = ''; $('missingBtns').style.display = '';
   $('count').innerHTML = got + '<small> / ' + total + '</small>';
   $('barfill').style.width = (100 * got / total) + '%';
   const g = $('grid');
@@ -544,7 +644,7 @@ $('recDl').onclick = () => { if (!lastRec) return; const a = document.createElem
 $('recRescan').onclick = async () => { if (lastRec) { $('recInfo').textContent = 'Reading the recording again...'; await scanVideoBlob(lastRec.blob, lastRec.secs); $('recInfo').textContent = S.done ? 'All frames found.' : 'Still missing some frames. Record another pass, or download the recording to decode it on the PC.'; } };
 
 // hook for testing
-window.QS = { feed, state: () => ({ id: S.id, total: S.total, got: S.parts.size, done: S.done, name: S.name, crc: S.crc }), reset: resetState, blob: () => S.blob, foreign: () => ({ id: F.id, count: F.count }) };
+window.QS = { feed, state: () => ({ v: S.v, id: S.id, total: S.total, got: S.v === 2 ? S.rows.size : S.parts.size, done: S.done, name: S.name, crc: S.crc }), reset: resetState, blob: () => S.blob, foreign: () => ({ id: F.id, count: F.count }) };
 restoreState();
 </script>
 <script>if('serviceWorker' in navigator&&(location.protocol==='https:'||location.hostname==='localhost'))navigator.serviceWorker.register('sw.js').catch(()=>{});</script>
