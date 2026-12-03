@@ -1,0 +1,823 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>FAST QR stream receiver</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#16181c">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+:root{color-scheme:dark;--bg:#16181c;--surf:#1f2228;--field:#272b32;--line:#363b44;--fg:#e6e8eb;--dim:#9aa1ab;--accent:#3d82f6;--ok:#3ecf8e;--warn:#f5b042;--bad:#ff6b6b;--r:14px;--dock:64px}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+body{padding:max(8px,env(safe-area-inset-top)) 16px calc(var(--dock) + 32px + env(safe-area-inset-bottom));max-width:640px;margin:0 auto}
+svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
+header{display:flex;align-items:center;gap:12px;min-height:48px;margin-bottom:8px}
+header img{width:28px;height:28px;border-radius:7px}
+header h1{font-size:16px;font-weight:600;margin:0;flex:1}
+button,label.btn{font:inherit;color:var(--fg);background:var(--field);border:1px solid var(--line);border-radius:12px;padding:0 16px;min-height:48px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px}
+button:active,label.btn:active{filter:brightness(1.25)}
+button:disabled{opacity:.45}
+button.icon{width:48px;padding:0;border-radius:50%;background:transparent;border-color:transparent;color:var(--dim)}
+button.quiet{background:transparent;border-color:transparent;color:var(--dim);min-height:40px;padding:0 8px;font-size:14px}
+.card{background:var(--surf);border:1px solid var(--line);border-radius:var(--r);padding:16px;margin:0 0 12px}
+.dim{color:var(--dim)}.small{font-size:14px}
+.good{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+.stage{position:relative;display:none;height:min(45vh,380px);margin-bottom:12px;background:#0b0c0f;border:2px solid var(--line);border-radius:var(--r);overflow:hidden}
+body[data-mode=scan] .stage,body[data-mode=rec] .stage{display:block}
+body[data-mode=rec] .stage{border-color:var(--bad)}
+#camwrap{position:absolute;inset:0;display:none}
+#cam{width:100%;height:100%;object-fit:cover;display:block}
+#flash{position:absolute;inset:0;border:4px solid var(--ok);border-radius:var(--r);opacity:0;transition:opacity .25s;pointer-events:none}
+.corner{position:absolute;width:30px;height:30px;border:3px solid rgba(255,255,255,.8);pointer-events:none}
+.corner.tl{left:14px;top:14px;border-right:0;border-bottom:0;border-top-left-radius:10px}
+.corner.tr{right:14px;top:14px;border-left:0;border-bottom:0;border-top-right-radius:10px}
+.corner.bl{left:14px;bottom:14px;border-right:0;border-top:0;border-bottom-left-radius:10px}
+.corner.br{right:14px;bottom:14px;border-left:0;border-top:0;border-bottom-right-radius:10px}
+#recBadge{position:absolute;left:14px;top:14px;margin-left:28px;background:var(--bad);color:#2a0606;font-weight:700;font-size:13px;border-radius:999px;padding:2px 10px;display:none}
+body[data-mode=rec] #recBadge{display:block}
+#howto{display:none;text-align:center;padding:28px 20px}
+#howto svg{width:44px;height:44px;stroke-width:1.5;color:var(--dim);margin-bottom:8px}
+body[data-mode=idle] #howto{display:block}
+body.hasdata #howto{display:none}
+#resultCard{display:none}
+body[data-mode=done] #resultCard,body[data-mode=fail] #resultCard{display:block}
+#resultCard{border-color:var(--ok);background:linear-gradient(180deg,rgba(62,207,142,.12),var(--surf) 75%)}
+body[data-mode=fail] #resultCard{border-color:var(--bad);background:linear-gradient(180deg,rgba(255,107,107,.12),var(--surf) 75%)}
+#resultMsg{word-break:break-word}
+#resultMsg .t{font-size:22px;font-weight:600;line-height:1.2}
+#resultMsg .n{margin-top:4px;font-size:16px}
+#resultInfo{margin-top:4px}
+#textWrap{margin-top:12px}
+#textOut{width:100%;min-height:100px;max-height:40vh;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:10px;font:13px/1.4 ui-monospace,Consolas,monospace}
+details summary{cursor:pointer;color:var(--dim);min-height:32px}
+#statusCard{display:none}
+#statusCard.has{display:block}
+#progressTop{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+#status{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+#count{font-size:22px;font-weight:600;font-variant-numeric:tabular-nums}
+#count small{font-size:16px;font-weight:400;color:var(--dim)}
+.bar{height:8px;background:var(--field);border-radius:4px;overflow:hidden;margin-top:12px}
+.bar b{display:block;height:100%;width:0;background:var(--ok);transition:width .15s}
+#grid{display:grid;gap:4px;margin-top:12px;max-height:18vh;overflow:auto}
+#grid.dense{grid-template-columns:repeat(auto-fill,minmax(10px,1fr));gap:2px}
+#grid i{display:block;aspect-ratio:1;border-radius:4px;background:var(--field);font-style:normal;font-size:11px;line-height:1;display:flex;align-items:center;justify-content:center;color:var(--dim)}
+#grid i.on{background:var(--ok);color:#04150d}
+#missingRow{display:none;margin-top:12px;font-size:14px}
+#missingText{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+#missingText.open{display:block}
+#missingBtns{display:flex;gap:4px;margin-top:2px}
+body[data-mode=done] #statusCard,body[data-mode=fail] #statusCard{display:none}
+#note{margin-top:8px;font-size:14px}
+#note:empty{display:none}
+#recCard,#foreignCard,#supportMsg{display:none}
+#supportMsg{border-color:var(--warn)}
+#pcMsg{display:none;border-color:var(--ok)}
+#pcSend{margin-top:10px;font-size:14px}
+#pcSend:empty{display:none}
+#foreignCard{position:fixed;z-index:6;left:16px;right:16px;bottom:calc(var(--dock) + 24px + env(safe-area-inset-bottom));max-width:608px;margin:0 auto;border-color:var(--warn);box-shadow:0 8px 24px rgba(0,0,0,.5)}
+#foreignCard .row{margin-top:12px}
+.row{display:flex;gap:8px}
+.row button{flex:1}
+#more{margin-bottom:12px}
+#more[hidden]{display:none}
+#more .row{margin:12px 0 0}
+code{background:#0f1115;padding:1px 6px;border-radius:5px;font-size:.92em;word-break:break-all}
+#pasteBox{width:100%;min-height:80px;margin-top:8px;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:10px;font:13px ui-monospace,Consolas,monospace}
+#dock{position:fixed;left:0;right:0;bottom:0;z-index:5;padding:8px 16px calc(8px + env(safe-area-inset-bottom));background:rgba(22,24,28,.94);backdrop-filter:blur(10px);border-top:1px solid var(--line)}
+#dock .in{max-width:640px;margin:0 auto;display:flex;gap:8px}
+#dock button{min-height:48px;height:48px}
+#dock .main{flex:1;min-width:0;font-size:17px;font-weight:600;overflow:hidden;white-space:nowrap}
+#dock .main span{overflow:hidden;text-overflow:ellipsis}
+#dock .side{width:56px;padding:0;flex:none}
+#dock .primary{background:var(--accent);border-color:var(--accent);color:#fff}
+#dock .okb{background:var(--ok);border-color:var(--ok);color:#04150d}
+#dock .dangerb{background:var(--bad);border-color:var(--bad);color:#2a0606}
+#startBtn,#stopBtn,#recStopBtn,#dlBtn,#againBtn,#recBtn,#copyBtn{display:none}
+body[data-mode=idle] #startBtn{display:inline-flex}
+body[data-mode=idle] #recBtn,body[data-mode=scan] #recBtn{display:inline-flex}
+body[data-mode=scan] #stopBtn{display:inline-flex}
+body[data-mode=rec] #recStopBtn{display:inline-flex}
+body[data-mode=done] #dlBtn{display:inline-flex}
+body[data-mode=fail] #againBtn{display:inline-flex}
+body[data-mode=done] #copyBtn{display:inline-flex}
+</style></head><body data-mode="idle">
+<header>
+  <img src="icon-192.png" alt="">
+  <h1>QR stream receiver <small style="font-size:.55em;opacity:.7">fast (experimental): grids, LZMA</small></h1>
+  <button class="icon" id="moreBtn" aria-label="More" title="More"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="19" cy="12" r="1.4" fill="currentColor"/></svg></button>
+</header>
+
+<div class="card" id="supportMsg"></div>
+<div class="card small" id="pcMsg"></div>
+
+<div class="card" id="howto">
+  <svg viewBox="0 0 24 24"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3.2"/></svg>
+  <div><b>Point the camera at the looping codes</b></div>
+  <div class="dim small">Frames can arrive in any order. Repeats are ignored.</div>
+</div>
+
+<div class="card" id="resultCard">
+  <div id="resultMsg"></div>
+  <div class="dim small" id="resultInfo"></div>
+  <details id="textWrap" style="display:none"><summary>Show the text</summary><textarea id="textOut" readonly spellcheck="false"></textarea></details>
+  <div id="pcSend"></div>
+  <button class="quiet" id="doneAgain" style="margin-top:8px">Scan another</button>
+</div>
+
+<div class="stage" id="stage">
+  <div id="camwrap"><video id="cam" muted playsinline></video><div id="flash"></div></div>
+  <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+  <div id="recBadge">&#9679; REC</div>
+</div>
+
+<div class="card" id="statusCard">
+  <div id="progressTop"><div id="status"></div><div id="count"></div></div>
+  <div class="bar"><b id="barfill"></b></div>
+  <div id="grid"></div>
+  <div id="missingRow"><div id="missingText"></div><div id="missingBtns"><button class="quiet" id="missingToggle">Show all</button><button class="quiet" id="copyMissing">Copy list</button></div></div>
+  <div id="note"></div>
+</div>
+
+<div class="card" id="recCard">
+  <div id="recInfo" class="small"></div>
+  <div class="row" style="margin-top:12px"><button id="recDl" style="display:none">Download the recording</button><button id="recRescan" style="display:none">Read it again</button></div>
+</div>
+
+<div class="card" id="foreignCard">
+  <div id="foreignMsg" class="small"></div>
+  <div class="row"><button id="switchBtn">Switch to that stream</button></div>
+</div>
+
+<div class="card" id="more" hidden>
+  <div class="row" style="margin-top:0">
+    <label class="btn" for="videoFile">Scan a video file</label>
+    <button id="resetBtn">Reset</button>
+  </div>
+  <input id="videoFile" type="file" accept="video/*" hidden>
+  <div style="margin-top:16px"><b>PC inbox</b></div>
+  <div class="dim small" id="pcStatus"></div>
+  <div class="row"><button id="pcSendBtn">Send the last file to the PC</button><button id="pcForget">Forget the PC</button></div>
+  <div class="dim small" style="margin-top:12px">To repeat missing frames, type the numbers from "Copy list" into "Show only frames" on the sending screen.</div>
+  <div class="dim small" id="diag" style="margin-top:12px"></div>
+  <details style="margin-top:12px"><summary>Paste frames (testing)</summary>
+    <div class="dim small">One per line, each starting with <code>QS1|</code>.</div>
+    <textarea id="pasteBox" spellcheck="false"></textarea>
+    <div class="row"><button id="pasteBtn">Feed frames</button></div>
+  </details>
+</div>
+
+<div id="dock"><div class="in">
+  <button class="main primary" id="startBtn"><svg viewBox="0 0 24 24"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3.2"/></svg><span>Scan</span></button>
+  <button class="main" id="stopBtn" disabled><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg><span>Stop</span></button>
+  <button class="main dangerb" id="recStopBtn" disabled><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg><span>Stop recording</span></button>
+  <button class="main okb" id="dlBtn"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg><span>Download</span></button>
+  <button class="main primary" id="againBtn"><span>Scan again</span></button>
+  <button class="side" id="recBtn" aria-label="Record" title="Record the screen, then read the recording"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5" fill="currentColor"/></svg></button>
+  <button class="side" id="copyBtn" aria-label="Copy text" title="Copy text"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></svg></button>
+</div></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+
+// ---------------------------------------------------------------- stream state and protocol (QS1)
+const S = { v: 1, id: null, total: 0, crc: '', name: '', parts: new Map(), done: false, blob: null, text: null,
+            clen: 0, chunk: 0, rows: new Map(), seen: new Set(), frames: [] };   // rows/seen/frames: fountain (QS2) streams
+const F = { id: null, name: '', total: 0, crc: '', count: 0, frame: null };   // a different stream that keeps showing up
+const STORE = 'qrstream_state_v1';
+let failed = false;
+function setMode() { document.body.dataset.mode = rec ? 'rec' : loopOn ? 'scan' : S.done ? 'done' : failed ? 'fail' : 'idle'; }
+
+function safeStore(fn) { try { return fn(); } catch (e) { return null; } }
+function saveState() {
+  if (!S.id || S.done) return;
+  if (S.v === 2) safeStore(() => localStorage.setItem(STORE, JSON.stringify({ v: 2, frames: S.frames })));
+  else safeStore(() => localStorage.setItem(STORE, JSON.stringify({ id: S.id, total: S.total, crc: S.crc, name: S.name, parts: [...S.parts] })));
+}
+let saveTimer = 0;
+function saveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(saveState, 700); }
+function clearSaved() { safeStore(() => localStorage.removeItem(STORE)); }
+function restoreState() {
+  const s = safeStore(() => JSON.parse(localStorage.getItem(STORE) || 'null'));
+  if (s && s.v === 2 && Array.isArray(s.frames) && s.frames.length) {
+    restoring = true; s.frames.forEach(feed); restoring = false;
+    if (S.id) $('note').innerHTML = '<span class="warn">Restored your earlier scan of this stream. Use the menu, then Reset, to start over.</span>';
+    return;
+  }
+  if (!s || !s.id || !Array.isArray(s.parts) || !s.parts.length) return;
+  S.id = s.id; S.total = s.total; S.crc = s.crc; S.name = s.name; S.parts = new Map(s.parts);
+  render();
+  $('note').innerHTML = '<span class="warn">Restored your earlier scan of this stream. Use the menu, then Reset, to start over.</span>';
+  if (S.parts.size === S.total) finish();
+}
+
+function resetState() {
+  S.id = null; S.total = 0; S.crc = ''; S.name = ''; S.parts = new Map(); S.done = false; S.blob = null; S.text = null;
+  S.v = 1; S.clen = 0; S.chunk = 0; S.rows = new Map(); S.seen = new Set(); S.frames = [];
+  F.id = null; F.count = 0; F.frame = null; failed = false; $('note').innerHTML = '';
+  $('foreignCard').style.display = 'none';
+  $('copyBtn').style.display = 'none'; $('textWrap').style.display = 'none'; $('textOut').value = ''; $('resultInfo').textContent = ''; $('pcSend').innerHTML = '';
+  clearSaved();
+  render();
+  setMode();
+}
+
+function parseFrame(text) {
+  const p = String(text).trim().split('|');
+  if (p.length < 7 || p[0] !== 'QS1') return null;
+  const payload = p.slice(6).join('|');
+  const index = Number(p[2]), total = Number(p[3]);
+  if (!Number.isInteger(index) || !Number.isInteger(total) || total < 1 || index < 0 || index >= total) return null;
+  if (!/^[0-9a-f]{8}$/.test(p[4]) || !/^[A-Za-z0-9_-]*$/.test(payload)) return null;
+  return { id: p[1], index, total, crc: p[4], name: p[5], payload };
+}
+
+function feed(text) {
+  if (String(text).trim().startsWith('QSPAIR|')) { pcPair(text); return 'pair'; }
+  if (String(text).trim().startsWith('QS2|')) return feed2(text);
+  const f = parseFrame(text);
+  if (!f) return 'ignored';
+  if (S.id === null) { S.v = 1; S.id = f.id; S.total = f.total; S.crc = f.crc; S.name = f.name; }
+  if (S.v !== 1 || f.id !== S.id || f.total !== S.total || f.crc !== S.crc) { noteForeign(f, text); return 'other-stream'; }
+  if (S.done || S.parts.has(f.index)) return 'duplicate';
+  S.parts.set(f.index, f.payload);
+  flash();
+  render();
+  saveSoon();
+  if (S.parts.size === S.total) finish();
+  return 'new';
+}
+
+// ---------------------------------------------------------------- fountain-coded streams (QS2)
+// QS2|id|K|compressed length|crc32|name|seed|degree|payload. Degree 0: the payload is piece <seed>.
+// Degree d: the XOR of d different pieces picked by mulberry32(seed) (next() % K, repeats skipped) - the same rule
+// as qr_send.py. Each new frame is reduced against the rows kept so far (Gaussian elimination over GF(2));
+// once K independent rows are in, the pieces are solved. Any K or so different frames are enough.
+let restoring = false;
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return (t ^ (t >>> 14)) >>> 0;
+  };
+}
+function fountainIndices(seed, d, k) {
+  if (d === 0) return [seed];
+  const rnd = mulberry32(seed), out = [], used = new Set();
+  while (out.length < d) { const i = rnd() % k; if (!used.has(i)) { used.add(i); out.push(i); } }
+  return out;
+}
+function parseFrame2(text) {
+  const p = String(text).trim().split('|');
+  if (p.length < 9 || p[0] !== 'QS2') return null;
+  const k = Number(p[2]), clen = Number(p[3]), seed = Number(p[6]), d = Number(p[7]), payload = p.slice(8).join('|');
+  if (![k, clen, seed, d].every(Number.isInteger) || k < 1 || clen < 0 || d < 0 || d > k || (d === 0 && (seed < 0 || seed >= k))) return null;
+  if (!/^[0-9a-f]{8}$/.test(p[4]) || !/^[A-Za-z0-9_-]*$/.test(payload)) return null;
+  return { id: p[1], total: k, clen, crc: p[4], name: p[5], seed, d, payload };
+}
+function lowestBit(mask) {
+  for (let w = 0; w < mask.length; w++) { const x = mask[w]; if (x) return w * 32 + (31 - Math.clz32(x & -x)); }
+  return -1;
+}
+function feed2(text) {
+  const f = parseFrame2(text);
+  if (!f) return 'ignored';
+  if (S.id === null) { S.v = 2; S.id = f.id; S.total = f.total; S.crc = f.crc; S.name = f.name; S.clen = f.clen; }
+  if (S.v !== 2 || f.id !== S.id || f.total !== S.total || f.crc !== S.crc) { noteForeign(f, text); return 'other-stream'; }
+  const key = f.seed + ':' + f.d;
+  if (S.done || S.seen.has(key)) return 'duplicate';
+  S.seen.add(key);
+  const data = b64uToBytes(f.payload);
+  if (!S.chunk) S.chunk = data.length;
+  if (data.length !== S.chunk) return 'ignored';
+  const mask = new Uint32Array(Math.ceil(S.total / 32));
+  fountainIndices(f.seed, f.d, S.total).forEach(i => { mask[i >>> 5] |= (1 << (i & 31)); });
+  const val = data;
+  for (;;) {
+    const low = lowestBit(mask);
+    if (low < 0) return 'duplicate';                      // adds nothing new
+    const row = S.rows.get(low);
+    if (!row) { S.rows.set(low, { mask, val }); break; }
+    for (let w = 0; w < mask.length; w++) mask[w] ^= row.mask[w];
+    for (let b = 0; b < val.length; b++) val[b] ^= row.val[b];
+  }
+  S.frames.push(String(text).trim());
+  if (!restoring) flash();
+  render();
+  saveSoon();
+  if (S.rows.size === S.total) finish();
+  return 'new';
+}
+function solve2() {                                        // every other piece in a row is higher: solve from the top down
+  const k = S.total, value = new Array(k);
+  for (let low = k - 1; low >= 0; low--) {
+    const row = S.rows.get(low), v = row.val.slice();
+    for (let w = 0; w < row.mask.length; w++) {
+      let x = row.mask[w];
+      while (x) { const bit = 31 - Math.clz32(x & -x); x &= x - 1; const j = w * 32 + bit; if (j !== low) { const o = value[j]; for (let b = 0; b < v.length; b++) v[b] ^= o[b]; } }
+    }
+    value[low] = v;
+  }
+  const comp = new Uint8Array(k * S.chunk);
+  value.forEach((v, i) => comp.set(v, i * S.chunk));
+  return comp.slice(0, S.clen);
+}
+
+function noteForeign(f, text) {
+  if (S.done) return;
+  if (F.id !== f.id || F.total !== f.total || F.crc !== f.crc) { F.id = f.id; F.total = f.total; F.crc = f.crc; F.name = f.name; F.count = 0; }
+  F.count++; F.frame = text;
+  if (F.count >= 5) {
+    $('foreignCard').style.display = 'block';
+    $('foreignMsg').innerHTML = '<b class="warn">Seeing a different stream:</b> ' + escapeHtml(F.name) + ' (' + F.total + ' frames). It does not match the one being collected (' + escapeHtml(S.name) + '). An old slideshow tab, or a re-made stream with other settings?';
+  }
+}
+$('switchBtn').onclick = () => { const fr = F.frame; resetState(); if (fr) feed(fr); };
+
+function b64uToBytes(s) {
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  const bin = atob(s), out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(bytes) { let c = 0xFFFFFFFF; for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 255] ^ (c >>> 8); return ((c ^ 0xFFFFFFFF) >>> 0).toString(16).padStart(8, '0'); }
+
+// ---------------------------------------------------------------- experimental: LZMA streams (qr_send_fast.py --lzma)
+// LZMA ("alone" / .lzma format) decoder, written from the LZMA specification (LzmaSpec). Decompress only.
+// lzmaDecode(Uint8Array) -> Uint8Array. Throws on corrupt data.
+function lzmaDecode(src) {
+  let ip = 0;
+  const d0 = src[0]; if (d0 >= 225) throw new Error('lzma: bad properties');
+  const lc = d0 % 9, lp = Math.floor(d0 / 9) % 5, pb = Math.floor(d0 / 45);
+  let size = -1, known = false;
+  { let lo = 0, hi = 0; for (let i = 0; i < 4; i++) lo += src[5 + i] * 2 ** (8 * i); for (let i = 0; i < 4; i++) hi += src[9 + i] * 2 ** (8 * i);
+    if (!(lo === 0xFFFFFFFF && hi === 0xFFFFFFFF)) { size = hi * 2 ** 32 + lo; known = true; } }
+  ip = 13;
+  let out = new Uint8Array(known ? size : Math.max(1 << 16, src.length * 4)), pos = 0;
+  // range decoder
+  if (src[ip++] !== 0) throw new Error('lzma: bad stream');
+  let range = 0xFFFFFFFF, code = 0;
+  for (let i = 0; i < 4; i++) code = (code * 256 + src[ip++]) >>> 0;
+  const P = (n) => { const a = new Uint16Array(n); a.fill(1024); return a; };
+  function bit(p, i) {
+    const bound = (range >>> 11) * p[i];
+    let b;
+    if (code < bound) { range = bound; p[i] += (2048 - p[i]) >>> 5; b = 0; }
+    else { range -= bound; code -= bound; p[i] -= p[i] >>> 5; b = 1; }
+    if (range < 16777216) { range = (range * 256) >>> 0; code = (code * 256 + src[ip++]) >>> 0; }
+    return b;
+  }
+  function direct(n) {
+    let r = 0;
+    while (n--) {
+      range = range >>> 1;
+      let b = 0; if (code >= range) { code -= range; b = 1; }
+      r = r * 2 + b;
+      if (range < 16777216) { range = (range * 256) >>> 0; code = (code * 256 + src[ip++]) >>> 0; }
+    }
+    return r;
+  }
+  function tree(p, base, nbits) { let m = 1; for (let i = 0; i < nbits; i++) m = (m << 1) + bit(p, base + m); return m - (1 << nbits); }
+  function rtree(p, base, nbits) { let m = 1, s = 0; for (let i = 0; i < nbits; i++) { const b = bit(p, base + m); m = (m << 1) + b; s |= b << i; } return s; }
+  const NPS = 1 << pb;
+  function lenDec() { return { c: P(2), low: P(NPS << 3), mid: P(NPS << 3), high: P(256) }; }
+  function lenGet(L, ps) {
+    if (!bit(L.c, 0)) return tree(L.low, ps << 3, 3);
+    if (!bit(L.c, 1)) return 8 + tree(L.mid, ps << 3, 3);
+    return 16 + tree(L.high, 0, 8);
+  }
+  const lit = P(0x300 << (lc + lp));
+  const isMatch = P(12 << 4), isRep = P(12), isRepG0 = P(12), isRepG1 = P(12), isRepG2 = P(12), isRep0Long = P(12 << 4);
+  const posSlot = P(4 << 6), posDec = P(115), align = P(16);
+  const lenD = lenDec(), repLenD = lenDec();
+  let state = 0, rep0 = 0, rep1 = 0, rep2 = 0, rep3 = 0;
+  const lpMask = (1 << lp) - 1, pbMask = NPS - 1;
+  function put(b) {
+    if (pos >= out.length) { const n = new Uint8Array(out.length * 2); n.set(out); out = n; }
+    out[pos++] = b;
+  }
+  for (;;) {
+    if (known && pos >= size) break;
+    const ps = pos & pbMask;
+    if (!bit(isMatch, (state << 4) + ps)) {
+      const prev = pos ? out[pos - 1] : 0;
+      const base = 0x300 * (((pos & lpMask) << lc) + (prev >>> (8 - lc)));
+      let s = 1;
+      if (state >= 7) {
+        let mb = out[pos - rep0 - 1];
+        do { const m = (mb >>> 7) & 1; mb <<= 1; const b = bit(lit, base + ((1 + m) << 8) + s); s = (s << 1) | b; if (m !== b) break; } while (s < 0x100);
+      }
+      while (s < 0x100) s = (s << 1) | bit(lit, base + s);
+      put(s - 0x100);
+      state = state < 4 ? 0 : state < 10 ? state - 3 : state - 6;
+      continue;
+    }
+    let len;
+    if (bit(isRep, state)) {
+      if (pos === 0) throw new Error('lzma: corrupt');
+      if (!bit(isRepG0, state)) {
+        if (!bit(isRep0Long, (state << 4) + ps)) { state = state < 7 ? 9 : 11; put(out[pos - rep0 - 1]); continue; }
+      } else {
+        let dist;
+        if (!bit(isRepG1, state)) dist = rep1;
+        else { if (!bit(isRepG2, state)) dist = rep2; else { dist = rep3; rep3 = rep2; } rep2 = rep1; }
+        rep1 = rep0; rep0 = dist;
+      }
+      len = lenGet(repLenD, ps);
+      state = state < 7 ? 8 : 11;
+    } else {
+      rep3 = rep2; rep2 = rep1; rep1 = rep0;
+      len = lenGet(lenD, ps);
+      state = state < 7 ? 7 : 10;
+      const ls = len < 3 ? len : 3;
+      const slot = tree(posSlot, ls << 6, 6);
+      let dist;
+      if (slot < 4) dist = slot;
+      else {
+        const nd = (slot >>> 1) - 1;
+        dist = (2 | (slot & 1)) * 2 ** nd;
+        if (slot < 14) dist += rtree(posDec, dist - slot, nd);
+        else dist += direct(nd - 4) * 16 + rtree(align, 0, 4);
+      }
+      if (dist === 0xFFFFFFFF) break;                    // end marker
+      rep0 = dist;
+      if (rep0 >= pos) throw new Error('lzma: corrupt distance');
+    }
+    len += 2;
+    if (known && pos + len > size) throw new Error('lzma: too long');
+    if (pos + len > out.length) { let n = out.length * 2; while (n < pos + len) n *= 2; const o = new Uint8Array(n); o.set(out); out = o; }
+    let from = pos - rep0 - 1;
+    while (len--) out[pos++] = out[from++];
+  }
+  return out.subarray(0, pos);
+}
+// zlib data always starts with 0x78; anything else is taken as LZMA ("alone" format, starts with 0x5D)
+async function decompress(comp) { return comp[0] === 0x78 ? inflate(comp) : lzmaDecode(comp); }
+
+async function inflate(bytes) {
+  const ds = new DecompressionStream('deflate');            // zlib format
+  const stream = new Blob([bytes]).stream().pipeThrough(ds);
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function finish() {
+  const card = $('resultCard'), msg = $('resultMsg'), info = $('resultInfo');
+  $('copyBtn').style.display = 'none'; $('textWrap').style.display = 'none'; info.textContent = ''; failed = false;
+  try {
+    let comp;
+    if (S.v === 2) comp = solve2();
+    else {
+      const chunks = [];
+      for (let i = 0; i < S.total; i++) chunks.push(b64uToBytes(S.parts.get(i)));
+      let n = 0; chunks.forEach(c => n += c.length);
+      comp = new Uint8Array(n); let o = 0; chunks.forEach(c => { comp.set(c, o); o += c.length; });
+    }
+    const raw = await decompress(comp);
+    const got = crc32(raw);
+    if (got !== S.crc) {
+      msg.innerHTML = '<div class="t bad">Checksum mismatch</div><div class="n">Expected ' + S.crc + ', got ' + got + '. Do not trust this file. Scan again.</div>';
+      failed = true; setMode();
+      return;
+    }
+    S.done = true;
+    S.blob = new Blob([raw], { type: 'application/octet-stream' });
+    $('dlBtn').style.display = ''; $('dlBtn').querySelector('span').textContent = 'Download';
+    msg.innerHTML = '<div class="t good">\u2713 Received and checked</div><div class="n">' + escapeHtml(S.name) + '</div>';
+    info.textContent = fmtBytes(raw.length) + ' \u00b7 ' + S.total + ' frames';
+    S.text = null;
+    if (!/\.(zip|gz|png|jpe?g|gif|pdf|exe|bin)$/i.test(S.name)) {            // any valid UTF-8 counts as text
+      try { S.text = new TextDecoder('utf-8', { fatal: true }).decode(raw); } catch (e) { S.text = null; }
+    }
+    if (S.text !== null) {
+      $('copyBtn').style.display = '';
+      $('textOut').value = S.text; $('textWrap').style.display = '';
+    }
+    if (navigator.vibrate && !restoring) navigator.vibrate([60, 40, 60]);
+    $('pcSend').innerHTML = ''; pcShowStatus();
+    if (pcGet() && !restoring) sendToPc();
+    clearSaved();
+    render();
+    stopCamera();
+    setMode();
+    try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { /* ignore */ }
+  } catch (e) {
+    msg.innerHTML = '<div class="t bad">Could not rebuild the file</div><div class="n">' + escapeHtml(String(e)) + '. Scan again.</div>';
+    failed = true; setMode();
+  }
+}
+
+function escapeHtml(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+function fmtBytes(n) { return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(2) + ' MB'; }
+
+// ---------------------------------------------------------------- UI
+function ranges(nums) {                       // [4,9,12,13,14] -> ['4', '9', '12-14']
+  const out = []; let a = nums[0], b = a;
+  for (let i = 1; i <= nums.length; i++) {
+    if (nums[i] === b + 1) { b = nums[i]; continue; }
+    out.push(a === b ? String(a) : a + '-' + b); a = nums[i]; b = a;
+  }
+  return out;
+}
+let missingList = '';
+function render() {
+  const got = S.parts.size, total = S.total, card = $('statusCard');
+  document.body.classList.toggle('hasdata', total > 0);
+  if (!total) { card.classList.remove('has'); $('status').textContent = ''; $('count').innerHTML = ''; $('barfill').style.width = '0'; $('grid').innerHTML = ''; $('grid').dataset.total = ''; $('missingRow').style.display = 'none'; return; }
+  card.classList.add('has');
+  $('status').textContent = S.name;
+  if (S.v === 2) {
+    const got2 = S.rows.size;
+    $('count').innerHTML = got2 + '<small> / ' + total + '</small>';
+    $('barfill').style.width = (100 * got2 / total) + '%';
+    $('grid').style.display = 'none'; $('missingBtns').style.display = 'none';
+    $('missingRow').style.display = S.done ? 'none' : 'block';
+    $('missingText').innerHTML = 'Fountain stream: any frames work. About <b>' + (total - got2) + '</b> more needed.';
+    return;
+  }
+  $('grid').style.display = ''; $('missingBtns').style.display = '';
+  $('count').innerHTML = got + '<small> / ' + total + '</small>';
+  $('barfill').style.width = (100 * got / total) + '%';
+  const g = $('grid');
+  if (g.dataset.total !== String(total)) {        // few frames: big numbered tiles; many frames: a dense map
+    g.dataset.total = total;
+    const few = total <= 40;
+    g.className = few ? '' : 'dense';
+    g.style.gridTemplateColumns = few ? 'repeat(' + Math.min(10, total) + ',1fr)' : '';
+    g.innerHTML = Array.from({ length: total }, (_, i) => '<i>' + (few ? i + 1 : '') + '</i>').join('');
+  }
+  const cells = g.children;
+  for (let i = 0; i < total; i++) cells[i].className = S.parts.has(i) ? 'on' : '';
+  const missing = []; for (let i = 0; i < total; i++) if (!S.parts.has(i)) missing.push(i + 1);
+  if (missing.length && got > 0) {
+    const r = ranges(missing); missingList = r.join(',');
+    $('missingText').innerHTML = '<b>Missing</b> ' + r.join(', ');
+    $('missingRow').style.display = 'block';
+  } else { missingList = ''; $('missingRow').style.display = 'none'; }
+}
+let flashT = 0;
+function flash() { const f = $('flash'); f.style.opacity = 1; clearTimeout(flashT); flashT = setTimeout(() => f.style.opacity = 0, 120); if (navigator.vibrate) navigator.vibrate(8); }
+
+$('dlBtn').onclick = () => { if (!S.blob) return; const a = document.createElement('a'); a.href = URL.createObjectURL(S.blob); a.download = S.name || 'file.bin'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 30000); };
+$('copyBtn').onclick = async () => {
+  let ok = false;
+  try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(S.text); ok = true; } } catch (e) { ok = false; }
+  if (!ok) {                                                       // older/insecure pages: select the text box and use the legacy command
+    const t = $('textOut'); $('textWrap').open = true; t.focus(); t.select();
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+  }
+  const ri = $('resultInfo'), keep = ri.textContent;
+  ri.textContent = ok ? 'Copied.' : 'Select the text below and copy it.';
+  if (!ok) $('textWrap').open = true;
+  setTimeout(() => { ri.textContent = keep; }, 2500);
+};
+$('resetBtn').onclick = () => { resetState(); $('more').hidden = true; };
+$('doneAgain').onclick = resetState;
+$('againBtn').onclick = resetState;
+$('moreBtn').onclick = () => { $('more').hidden = !$('more').hidden; };
+$('missingToggle').onclick = () => { const t = $('missingText'); t.classList.toggle('open'); $('missingToggle').textContent = t.classList.contains('open') ? 'Less' : 'Show all'; };
+$('copyMissing').onclick = async () => {
+  let ok = false;
+  try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(missingList); ok = true; } } catch (e) { ok = false; }
+  $('copyMissing').textContent = ok ? 'Copied' : missingList;
+  setTimeout(() => $('copyMissing').textContent = 'Copy list', 2500);
+};
+$('pasteBtn').onclick = () => { $('pasteBox').value.split(/\r?\n/).forEach(l => { if (l.trim()) feed(l); }); };
+
+// ---------------------------------------------------------------- reading QR codes from a video frame
+const hasBD = 'BarcodeDetector' in window;
+let detector = null, detectorTried = false;
+async function getDetector() {
+  if (detector) return detector;
+  if (detectorTried || !hasBD) return null;
+  detectorTried = true;
+  try {
+    const fmts = await BarcodeDetector.getSupportedFormats();
+    if (fmts && fmts.indexOf('qr_code') === -1) return null;     // present but cannot read QR (e.g. no Play services)
+    detector = new BarcodeDetector({ formats: ['qr_code'] });
+  } catch (e) { detector = null; }
+  return detector;
+}
+const work = document.createElement('canvas'); const wctx = work.getContext('2d', { willReadFrequently: true });
+async function readCodes(video) {
+  const d = await getDetector();
+  if (d) { try { return (await d.detect(video)).map(b => b.rawValue); } catch (e) { return []; } }
+  if (window.jsQR) {                                              // optional fallback if jsQR is pasted into this file
+    const w = video.videoWidth, h = video.videoHeight; if (!w) return [];
+    work.width = w; work.height = h; wctx.drawImage(video, 0, 0, w, h);
+    const r = window.jsQR(wctx.getImageData(0, 0, w, h).data, w, h, { inversionAttempts: 'dontInvert' });
+    return r ? [r.data] : [];
+  }
+  return [];
+}
+function showSupport(html) { const m = $('supportMsg'); m.style.display = 'block'; m.innerHTML = html; }
+async function checkDecoder() {
+  if (await getDetector() || window.jsQR) return true;
+  if (!window.isSecureContext) {
+    showSupport('<b class="warn">Chrome treats this page as not secure, so it hides its QR reader and the camera.</b> The address bar shows a warning symbol. Fix: in Chrome open <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>, add <code>' + escapeHtml(location.origin) + '</code> (exactly, no slash after it), set it to Enabled, tap Relaunch, then open this page again. Or open the page from an https address.');
+  } else if (!hasBD) {
+    showSupport('<b class="warn">This browser has no QR reader built in.</b> Use Chrome on Android with Google Play services.');
+  } else {
+    showSupport('<b class="warn">The QR reader in this browser cannot read QR codes</b> (it may need Google Play services to finish installing). Try again in a minute, or scan a video file.');
+  }
+  return false;
+}
+checkDecoder();
+$('diag').textContent = location.origin + ' | secure page: ' + (window.isSecureContext ? 'yes' : 'NO') + ' | QR reader: ' + (hasBD ? 'present' : 'missing') + ' | camera API: ' + (navigator.mediaDevices && navigator.mediaDevices.getUserMedia ? 'present' : 'missing');
+
+// ---------------------------------------------------------------- live camera
+let stream = null, loopOn = false, wakeLock = null, starting = false;
+async function takeWakeLock() { try { if (navigator.wakeLock && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); } } catch (e) { /* ignore */ } }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && loopOn) takeWakeLock(); });
+async function startCamera() {
+  if (starting || loopOn) return;
+  starting = true; $('startBtn').disabled = true;
+  try {
+    if (!(await checkDecoder())) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.isSecureContext) {
+      showSupport('<b class="warn">The camera is blocked on this kind of page.</b> Browsers only allow it on https or localhost, not on a file saved to the phone. Open this page from an https address (see the README), or film the screen with the normal camera app and use <b>Scan a video file</b>.');
+      return;
+    }
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+    } catch (e) {
+      showSupport('<b class="bad">Camera blocked or unavailable:</b> ' + escapeHtml(e.name || String(e)) + '. Allow camera access for this page in the browser settings and try again.');
+      return;
+    }
+    const track = stream.getVideoTracks()[0];
+    try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) { /* not supported */ }
+    const v = $('cam'); v.srcObject = stream; await v.play();
+    $('camwrap').style.display = 'block'; $('stopBtn').disabled = false;
+    await takeWakeLock();
+    loopOn = true; setMode(); scanLoop();
+  } finally {
+    starting = false;
+    if (!loopOn) $('startBtn').disabled = false;
+  }
+}
+async function scanLoop() {
+  const v = $('cam');
+  while (loopOn) {
+    if (v.readyState >= 2) { const codes = await readCodes(v); codes.forEach(feed); }
+    await new Promise(r => setTimeout(r, 60));
+  }
+}
+function stopCamera() {
+  loopOn = false;
+  if (rec && rec.state !== 'inactive') { try { rec.stop(); } catch (e) { /* ignore */ } }
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  if (wakeLock) { try { wakeLock.release(); } catch (e) { /* ignore */ } wakeLock = null; }
+  $('cam').srcObject = null; $('camwrap').style.display = 'none'; $('startBtn').disabled = false; $('stopBtn').disabled = true; setMode();
+}
+$('startBtn').onclick = startCamera;
+$('stopBtn').onclick = stopCamera;
+
+// ---------------------------------------------------------------- scan a recorded video (a picked file or our own recording)
+async function scanVideoBlob(blob, secsHint) {
+  if (!(await checkDecoder())) return false;
+  const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.preload = 'auto';
+  const url = URL.createObjectURL(blob); v.src = url;
+  $('note').textContent = 'Reading the video...'; $('statusCard').classList.add('has');
+  const loaded = await new Promise(res => { v.onloadeddata = () => res(true); v.onerror = () => res(false); setTimeout(() => res(false), 20000); });
+  if (!loaded) { $('note').textContent = 'Cannot read this video file.'; URL.revokeObjectURL(url); return false; }
+  let busy = false, finished = false;
+  const step = async () => { if (busy || finished) return; busy = true; try { (await readCodes(v)).forEach(feed); } finally { busy = false; } };
+  let timer = null;
+  const known = isFinite(v.duration) && v.duration > 0;          // a MediaRecorder file has no length until it is played
+  const limitMs = ((known ? v.duration : (secsHint || 60)) * 2 + 20) * 1000;
+  const end = new Promise(res => {
+    const stop = () => res();
+    v.onended = stop; v.onerror = stop;
+    v.onpause = () => { if (v.ended || (known && v.currentTime >= v.duration - 0.05)) res(); };
+    setTimeout(stop, limitMs);                                    // never hang
+  });
+  v.playbackRate = 0.5;                                           // slow playback gives the detector time per frame
+  if ('requestVideoFrameCallback' in v) {
+    const loop = async () => { if (finished) return; await step(); v.requestVideoFrameCallback(loop); };
+    v.requestVideoFrameCallback(loop);
+  } else { timer = setInterval(step, 70); }
+  try { await v.play(); } catch (err) { $('note').textContent = 'The browser refused to play the video. Tap the button again.'; finished = true; clearInterval(timer); URL.revokeObjectURL(url); return false; }
+  await end;
+  finished = true; clearInterval(timer);
+  URL.revokeObjectURL(url);
+  $('note').textContent = S.done ? '' : 'The video ended before all frames were seen. Record or scan another pass: frames add up.';
+  render();
+  return true;
+}
+$('videoFile').onchange = async e => {
+  const file = e.target.files[0]; e.target.value = ''; if (!file) return;
+  await scanVideoBlob(file);
+};
+
+// ---------------------------------------------------------------- record from the page, then read the recording
+let rec = null, recChunks = [], recTimer = 0, recStart = 0, lastRec = null;
+function pickMime() {
+  const c = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
+  for (const m of c) { try { if (MediaRecorder.isTypeSupported(m)) return m; } catch (e) { /* ignore */ } }
+  return '';
+}
+function stampName(ext) { const d = new Date(), p = n => String(n).padStart(2, '0'); return 'qrstream-recording-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.' + ext; }
+async function startRecording() {
+  if (rec) return;
+  $('recCard').style.display = 'block';
+  if (!window.MediaRecorder) { $('recInfo').innerHTML = '<span class="bad">This browser cannot record video.</span> Use Chrome on Android.'; return; }
+  if (!loopOn) { await startCamera(); if (!loopOn) return; }
+  const mime = pickMime();
+  try { rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 8000000 } : { videoBitsPerSecond: 8000000 }); }
+  catch (e) { try { rec = new MediaRecorder(stream); } catch (e2) { rec = null; $('recInfo').innerHTML = '<span class="bad">Could not start recording:</span> ' + escapeHtml(String(e2)); return; } }
+  recChunks = [];
+  rec.ondataavailable = e => { if (e.data && e.data.size) recChunks.push(e.data); };
+  rec.onstop = onRecStopped;
+  rec.start(1000);
+  recStart = Date.now(); setMode();
+  $('recBtn').disabled = true; $('recStopBtn').disabled = false; $('recDl').style.display = 'none'; $('recRescan').style.display = 'none';
+  recTimer = setInterval(() => {
+    const secs = Math.round((Date.now() - recStart) / 1000);
+    $('recBadge').textContent = '\u25cf REC ' + secs + ' s';
+    $('recInfo').innerHTML = '<b class="bad">Recording ' + secs + ' s.</b> Keep steady for two or three passes. It stops by itself at 90 s.';
+    if (secs >= 90) stopRecording();
+  }, 500);
+}
+function stopRecording() { if (rec && rec.state !== 'inactive') rec.stop(); }
+async function onRecStopped() {
+  clearInterval(recTimer);
+  const secs = (Date.now() - recStart) / 1000, type = (rec && rec.mimeType) || 'video/webm';
+  rec = null; setMode();
+  $('recBtn').disabled = false; $('recStopBtn').disabled = true;
+  const blob = new Blob(recChunks, { type }); recChunks = [];
+  lastRec = { blob, secs, name: stampName(type.indexOf('mp4') >= 0 ? 'mp4' : 'webm') };
+  if (loopOn) stopCamera();
+  $('recDl').style.display = ''; $('recRescan').style.display = '';
+  $('recInfo').textContent = 'Recorded ' + secs.toFixed(0) + ' s (' + fmtBytes(blob.size) + ').' + (S.done ? '' : ' Reading it now...');
+  if (!S.done) {
+    await scanVideoBlob(blob, secs);
+    $('recInfo').textContent = 'Recorded ' + secs.toFixed(0) + ' s (' + fmtBytes(blob.size) + '). ' + (S.done ? 'All frames found.' : 'Not every frame was found yet: record another pass, or download the recording to decode it on the PC.');
+  }
+}
+$('recBtn').onclick = startRecording;
+$('recStopBtn').onclick = stopRecording;
+$('recDl').onclick = () => { if (!lastRec) return; const a = document.createElement('a'); a.href = URL.createObjectURL(lastRec.blob); a.download = lastRec.name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); };
+$('recRescan').onclick = async () => { if (lastRec) { $('recInfo').textContent = 'Reading the recording again...'; await scanVideoBlob(lastRec.blob, lastRec.secs); $('recInfo').textContent = S.done ? 'All frames found.' : 'Still missing some frames. Record another pass, or download the recording to decode it on the PC.'; } };
+
+// ---------------------------------------------------------------- PC inbox (qr_inbox.py on the user's PC, over Tailscale)
+// Pair once: qr_inbox.py --pair shows a code "QSPAIR|<https address>|<token>"; scanning it stores both here.
+// After that every file that passes the checksum is sent to the PC automatically.
+const PC_KEY = 'qrstream_pc_v1';
+function pcGet() { return safeStore(() => JSON.parse(localStorage.getItem(PC_KEY) || 'null')); }
+function pcShowStatus() {
+  const pc = pcGet();
+  $('pcStatus').textContent = pc ? 'Paired with ' + pc.url + '. Received files are sent there automatically.' : 'Not paired. On the PC run: python qr_inbox.py --pair, then Scan its code.';
+  $('pcSendBtn').disabled = !pc || !S.blob; $('pcForget').disabled = !pc;
+}
+function pcMessage(html, good) { const m = $('pcMsg'); m.innerHTML = html; m.style.display = 'block'; m.style.borderColor = good ? 'var(--ok)' : 'var(--bad)'; }
+async function pcPair(text) {
+  const p = String(text).trim().split('|');
+  if (p.length !== 3 || !/^https:\/\/[^\s|]+$|^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(p[1]) || p[2].length < 16) return 'ignored';
+  const pc = { url: p[1].replace(/\/+$/, ''), token: p[2] };
+  const old = pcGet();
+  if (old && old.url === pc.url && old.token === pc.token) return 'duplicate';
+  safeStore(() => localStorage.setItem(PC_KEY, JSON.stringify(pc)));
+  if (loopOn) stopCamera();
+  pcShowStatus();
+  pcMessage('Pairing with ' + escapeHtml(pc.url) + '...', true);
+  try {
+    const r = await fetch(pc.url + '/ping', { headers: { 'X-QS-Token': pc.token } });
+    if (!r.ok) throw new Error('the PC answered ' + r.status);
+    pcMessage('<b class="good">\u2713 Paired with your PC.</b> Received files will be saved there automatically.', true);
+  } catch (e) {
+    pcMessage('<b class="bad">Saved the pairing, but the PC did not answer:</b> ' + escapeHtml(String(e.message || e)) + '. Is qr_inbox.py running, Tailscale on (phone and PC), and tailscale serve set up?', false);
+  }
+  return 'pair';
+}
+async function sendToPc() {
+  const pc = pcGet(), line = $('pcSend');
+  if (!pc || !S.blob || !S.done) return;
+  line.innerHTML = '<span class="dim">Sending to the PC...</span>';
+  try {
+    const r = await fetch(pc.url + '/upload', { method: 'POST', body: S.blob,
+      headers: { 'X-QS-Token': pc.token, 'X-QS-Name': encodeURIComponent(S.name || 'file.bin'), 'X-QS-CRC': S.crc } });
+    let j = {}; try { j = await r.json(); } catch (e) { /* not json */ }
+    if (!r.ok) throw new Error(j.error || ('the PC answered ' + r.status));
+    line.innerHTML = '<span class="good">\u2713 Saved on the PC</span> <span class="dim">(' + escapeHtml(j.id || '') + ')</span>';
+  } catch (e) {
+    line.innerHTML = '<span class="bad">Not sent to the PC:</span> ' + escapeHtml(String(e.message || e)) + ' <button class="quiet" id="pcRetry">Retry</button>';
+    $('pcRetry').onclick = sendToPc;
+  }
+}
+$('pcSendBtn').onclick = () => { $('more').hidden = true; sendToPc(); };
+$('pcForget').onclick = () => { safeStore(() => localStorage.removeItem(PC_KEY)); pcShowStatus(); $('pcMsg').style.display = 'none'; };
+pcShowStatus();
+
+// hook for testing
+window.QS = { feed, state: () => ({ v: S.v, id: S.id, total: S.total, got: S.v === 2 ? S.rows.size : S.parts.size, done: S.done, name: S.name, crc: S.crc }), reset: resetState, blob: () => S.blob, foreign: () => ({ id: F.id, count: F.count }) };
+restoreState();
+</script>
+<script>if('serviceWorker' in navigator&&(location.protocol==='https:'||location.hostname==='localhost'))navigator.serviceWorker.register('sw.js').catch(()=>{});</script>
+</body></html>
