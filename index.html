@@ -350,6 +350,118 @@ function b64uToBytes(s) {
 const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
 function crc32(bytes) { let c = 0xFFFFFFFF; for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 255] ^ (c >>> 8); return ((c ^ 0xFFFFFFFF) >>> 0).toString(16).padStart(8, '0'); }
 
+// ---------------------------------------------------------------- LZMA support (qr_send.py default compression)
+// LZMA ("alone" / .lzma format) decoder, written from the LZMA specification (LzmaSpec). Decompress only.
+// lzmaDecode(Uint8Array) -> Uint8Array. Throws on corrupt data.
+function lzmaDecode(src) {
+  let ip = 0;
+  const d0 = src[0]; if (d0 >= 225) throw new Error('lzma: bad properties');
+  const lc = d0 % 9, lp = Math.floor(d0 / 9) % 5, pb = Math.floor(d0 / 45);
+  let size = -1, known = false;
+  { let lo = 0, hi = 0; for (let i = 0; i < 4; i++) lo += src[5 + i] * 2 ** (8 * i); for (let i = 0; i < 4; i++) hi += src[9 + i] * 2 ** (8 * i);
+    if (!(lo === 0xFFFFFFFF && hi === 0xFFFFFFFF)) { size = hi * 2 ** 32 + lo; known = true; } }
+  ip = 13;
+  let out = new Uint8Array(known ? size : Math.max(1 << 16, src.length * 4)), pos = 0;
+  // range decoder
+  if (src[ip++] !== 0) throw new Error('lzma: bad stream');
+  let range = 0xFFFFFFFF, code = 0;
+  for (let i = 0; i < 4; i++) code = (code * 256 + src[ip++]) >>> 0;
+  const P = (n) => { const a = new Uint16Array(n); a.fill(1024); return a; };
+  function bit(p, i) {
+    const bound = (range >>> 11) * p[i];
+    let b;
+    if (code < bound) { range = bound; p[i] += (2048 - p[i]) >>> 5; b = 0; }
+    else { range -= bound; code -= bound; p[i] -= p[i] >>> 5; b = 1; }
+    if (range < 16777216) { range = (range * 256) >>> 0; code = (code * 256 + src[ip++]) >>> 0; }
+    return b;
+  }
+  function direct(n) {
+    let r = 0;
+    while (n--) {
+      range = range >>> 1;
+      let b = 0; if (code >= range) { code -= range; b = 1; }
+      r = r * 2 + b;
+      if (range < 16777216) { range = (range * 256) >>> 0; code = (code * 256 + src[ip++]) >>> 0; }
+    }
+    return r;
+  }
+  function tree(p, base, nbits) { let m = 1; for (let i = 0; i < nbits; i++) m = (m << 1) + bit(p, base + m); return m - (1 << nbits); }
+  function rtree(p, base, nbits) { let m = 1, s = 0; for (let i = 0; i < nbits; i++) { const b = bit(p, base + m); m = (m << 1) + b; s |= b << i; } return s; }
+  const NPS = 1 << pb;
+  function lenDec() { return { c: P(2), low: P(NPS << 3), mid: P(NPS << 3), high: P(256) }; }
+  function lenGet(L, ps) {
+    if (!bit(L.c, 0)) return tree(L.low, ps << 3, 3);
+    if (!bit(L.c, 1)) return 8 + tree(L.mid, ps << 3, 3);
+    return 16 + tree(L.high, 0, 8);
+  }
+  const lit = P(0x300 << (lc + lp));
+  const isMatch = P(12 << 4), isRep = P(12), isRepG0 = P(12), isRepG1 = P(12), isRepG2 = P(12), isRep0Long = P(12 << 4);
+  const posSlot = P(4 << 6), posDec = P(115), align = P(16);
+  const lenD = lenDec(), repLenD = lenDec();
+  let state = 0, rep0 = 0, rep1 = 0, rep2 = 0, rep3 = 0;
+  const lpMask = (1 << lp) - 1, pbMask = NPS - 1;
+  function put(b) {
+    if (pos >= out.length) { const n = new Uint8Array(out.length * 2); n.set(out); out = n; }
+    out[pos++] = b;
+  }
+  for (;;) {
+    if (known && pos >= size) break;
+    const ps = pos & pbMask;
+    if (!bit(isMatch, (state << 4) + ps)) {
+      const prev = pos ? out[pos - 1] : 0;
+      const base = 0x300 * (((pos & lpMask) << lc) + (prev >>> (8 - lc)));
+      let s = 1;
+      if (state >= 7) {
+        let mb = out[pos - rep0 - 1];
+        do { const m = (mb >>> 7) & 1; mb <<= 1; const b = bit(lit, base + ((1 + m) << 8) + s); s = (s << 1) | b; if (m !== b) break; } while (s < 0x100);
+      }
+      while (s < 0x100) s = (s << 1) | bit(lit, base + s);
+      put(s - 0x100);
+      state = state < 4 ? 0 : state < 10 ? state - 3 : state - 6;
+      continue;
+    }
+    let len;
+    if (bit(isRep, state)) {
+      if (pos === 0) throw new Error('lzma: corrupt');
+      if (!bit(isRepG0, state)) {
+        if (!bit(isRep0Long, (state << 4) + ps)) { state = state < 7 ? 9 : 11; put(out[pos - rep0 - 1]); continue; }
+      } else {
+        let dist;
+        if (!bit(isRepG1, state)) dist = rep1;
+        else { if (!bit(isRepG2, state)) dist = rep2; else { dist = rep3; rep3 = rep2; } rep2 = rep1; }
+        rep1 = rep0; rep0 = dist;
+      }
+      len = lenGet(repLenD, ps);
+      state = state < 7 ? 8 : 11;
+    } else {
+      rep3 = rep2; rep2 = rep1; rep1 = rep0;
+      len = lenGet(lenD, ps);
+      state = state < 7 ? 7 : 10;
+      const ls = len < 3 ? len : 3;
+      const slot = tree(posSlot, ls << 6, 6);
+      let dist;
+      if (slot < 4) dist = slot;
+      else {
+        const nd = (slot >>> 1) - 1;
+        dist = (2 | (slot & 1)) * 2 ** nd;
+        if (slot < 14) dist += rtree(posDec, dist - slot, nd);
+        else dist += direct(nd - 4) * 16 + rtree(align, 0, 4);
+      }
+      if (dist === 0xFFFFFFFF) break;                    // end marker
+      rep0 = dist;
+      if (rep0 >= pos) throw new Error('lzma: corrupt distance');
+    }
+    len += 2;
+    if (known && pos + len > size) throw new Error('lzma: too long');
+    if (pos + len > out.length) { let n = out.length * 2; while (n < pos + len) n *= 2; const o = new Uint8Array(n); o.set(out); out = o; }
+    let from = pos - rep0 - 1;
+    while (len--) out[pos++] = out[from++];
+  }
+  return out.subarray(0, pos);
+}
+// zlib data always starts with 0x78; anything else is taken as LZMA ("alone" format, starts with 0x5D)
+async function decompress(comp) { return comp[0] === 0x78 ? inflate(comp) : lzmaDecode(comp); }
+
 async function inflate(bytes) {
   const ds = new DecompressionStream('deflate');            // zlib format
   const stream = new Blob([bytes]).stream().pipeThrough(ds);
@@ -368,7 +480,7 @@ async function finish() {
       let n = 0; chunks.forEach(c => n += c.length);
       comp = new Uint8Array(n); let o = 0; chunks.forEach(c => { comp.set(c, o); o += c.length; });
     }
-    const raw = await inflate(comp);
+    const raw = await decompress(comp);
     const got = crc32(raw);
     if (got !== S.crc) {
       msg.innerHTML = '<div class="t bad">Checksum mismatch</div><div class="n">Expected ' + S.crc + ', got ' + got + '. Do not trust this file. Scan again.</div>';
