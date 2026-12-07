@@ -468,6 +468,49 @@ async function inflate(bytes) {
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
+// An Office file (.xlsx, .docx, ...) arrives with its parts stored unzipped, which compresses far better; the sender marks
+// it with the zip comment QS-REPACK-1. Zip the parts again (same rule as restore_office in qr_send.py).
+const REPACK_MARK = 'QS-REPACK-1';
+async function deflateRaw(bytes) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+async function restoreOffice(data) {
+  const n = data.length, m = REPACK_MARK.length;
+  if (n < 22 + m || String.fromCharCode.apply(null, data.subarray(n - m)) !== REPACK_MARK) return data;
+  try { new CompressionStream('deflate-raw'); } catch (e) { return data; }      // old browser: the unzipped file opens too
+  const view = new DataView(data.buffer, data.byteOffset, n), end = n - m - 22;
+  const u16 = o => view.getUint16(o, true), u32 = o => view.getUint32(o, true);
+  const count = u16(end + 10);
+  let at = u32(end + 16), offset = 0;
+  const files = [], directory = [];
+  for (let i = 0; i < count; i++) {
+    const nameLen = u16(at + 28), name = data.subarray(at + 46, at + 46 + nameLen);
+    const size = u32(at + 24), local = u32(at + 42);
+    const start = local + 30 + u16(local + 26) + u16(local + 28), plain = data.subarray(start, start + size);
+    const store = new TextDecoder().decode(name) === 'mimetype';                // OpenDocument wants it stored
+    const body = store ? plain : await deflateRaw(plain);
+    const head = new Uint8Array(30 + nameLen), h = new DataView(head.buffer);
+    const entry = data.slice(at, at + 46 + nameLen), c = new DataView(entry.buffer);
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true);
+    head.set(data.subarray(at + 8, at + 10), 6);                                // flags (UTF-8 names)
+    h.setUint16(8, store ? 0 : 8, true);
+    head.set(data.subarray(at + 12, at + 20), 10);                              // time, date, CRC of the part
+    h.setUint32(18, body.length, true); h.setUint32(22, size, true); h.setUint16(26, nameLen, true);
+    head.set(name, 30);
+    c.setUint16(10, store ? 0 : 8, true); c.setUint32(20, body.length, true);
+    c.setUint16(30, 0, true); c.setUint16(32, 0, true); c.setUint32(42, offset, true);
+    files.push(head, body); directory.push(entry);
+    offset += head.length + body.length;
+    at += 46 + nameLen + u16(at + 30) + u16(at + 32);
+  }
+  const dirSize = directory.reduce((s, e) => s + e.length, 0);
+  const tail = new Uint8Array(22), t = new DataView(tail.buffer);
+  t.setUint32(0, 0x06054b50, true); t.setUint16(8, count, true); t.setUint16(10, count, true);
+  t.setUint32(12, dirSize, true); t.setUint32(16, offset, true);
+  return new Uint8Array(await new Blob(files.concat(directory, [tail])).arrayBuffer());
+}
+
 async function finish() {
   const card = $('resultCard'), msg = $('resultMsg'), info = $('resultInfo');
   $('copyBtn').style.display = 'none'; $('textWrap').style.display = 'none'; info.textContent = ''; failed = false;
@@ -487,13 +530,15 @@ async function finish() {
       failed = true; setMode();
       return;
     }
+    const file = await restoreOffice(raw);
+    S.fileCrc = file === raw ? S.crc : crc32(file);          // the PC inbox checks the file it is given
     S.done = true;
-    S.blob = new Blob([raw], { type: 'application/octet-stream' });
+    S.blob = new Blob([file], { type: 'application/octet-stream' });
     $('dlBtn').style.display = ''; $('dlBtn').querySelector('span').textContent = 'Download';
     msg.innerHTML = '<div class="t good">\u2713 Received and checked</div><div class="n">' + escapeHtml(S.name) + '</div>';
-    info.textContent = fmtBytes(raw.length) + ' \u00b7 ' + S.total + ' frames';
+    info.textContent = fmtBytes(file.length) + ' \u00b7 ' + S.total + ' frames';
     S.text = null;
-    if (!/\.(zip|gz|png|jpe?g|gif|pdf|exe|bin)$/i.test(S.name)) {            // any valid UTF-8 counts as text
+    if (!/\.(zip|gz|png|jpe?g|gif|pdf|exe|bin|xls[xm]|docx|pptx|od[tsp])$/i.test(S.name)) {            // any valid UTF-8 counts as text
       try { S.text = new TextDecoder('utf-8', { fatal: true }).decode(raw); } catch (e) { S.text = null; }
     }
     if (S.text !== null) {
@@ -666,8 +711,15 @@ async function scanLoop() {
   const v = $('cam');
   while (loopOn) {
     if (v.readyState >= 2) { const codes = await readCodes(v); codes.forEach(feed); }
-    await new Promise(r => setTimeout(r, 60));
+    await nextFrame(v);
   }
+}
+// Wait for the camera's next frame, with no fixed pause: every extra millisecond here is a code that can be missed.
+function nextFrame(v) {
+  return new Promise(r => {
+    const t = setTimeout(r, v.requestVideoFrameCallback ? 100 : 60);
+    if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(() => { clearTimeout(t); r(); });
+  });
 }
 function stopCamera() {
   loopOn = false;
@@ -802,7 +854,7 @@ async function sendToPc() {
   line.innerHTML = '<span class="dim">Sending to the PC...</span>';
   try {
     const r = await fetch(pc.url + '/upload', { method: 'POST', body: S.blob,
-      headers: { 'X-QS-Token': pc.token, 'X-QS-Name': encodeURIComponent(S.name || 'file.bin'), 'X-QS-CRC': S.crc } });
+      headers: { 'X-QS-Token': pc.token, 'X-QS-Name': encodeURIComponent(S.name || 'file.bin'), 'X-QS-CRC': S.fileCrc || S.crc } });
     let j = {}; try { j = await r.json(); } catch (e) { /* not json */ }
     if (!r.ok) throw new Error(j.error || ('the PC answered ' + r.status));
     line.innerHTML = '<span class="good">\u2713 Saved on the PC</span> <span class="dim">(' + escapeHtml(j.id || '') + ')</span>';
