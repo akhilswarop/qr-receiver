@@ -95,6 +95,9 @@ code{background:#0f1115;padding:1px 6px;border-radius:5px;font-size:.92em;word-b
 #dock .primary{background:var(--accent);border-color:var(--accent);color:#fff}
 #dock .okb{background:var(--ok);border-color:var(--ok);color:#04150d}
 #dock .dangerb{background:var(--bad);border-color:var(--bad);color:#2a0606}
+#dock .side#dockReset{width:auto;padding:0 14px;gap:6px;font-size:15px;display:none}
+body.hasdata #dock #dockReset,body[data-mode=fail] #dock #dockReset{display:inline-flex}
+#dockReset.arm{background:var(--warn);border-color:var(--warn);color:#2a1a00}
 #startBtn,#stopBtn,#recStopBtn,#dlBtn,#againBtn,#recBtn,#copyBtn{display:none}
 body[data-mode=idle] #startBtn{display:inline-flex}
 body[data-mode=idle] #recBtn,body[data-mode=scan] #recBtn{display:inline-flex}
@@ -175,6 +178,7 @@ body[data-mode=done] #copyBtn{display:inline-flex}
   <button class="main dangerb" id="recStopBtn" disabled><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg><span>Stop recording</span></button>
   <button class="main okb" id="dlBtn"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg><span>Download</span></button>
   <button class="main primary" id="againBtn"><span>Scan again</span></button>
+  <button class="side" id="dockReset" aria-label="Reset" title="Clear this scan and start over"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.5-5.8M4 4v4h4"/></svg><span>Reset</span></button>
   <button class="side" id="recBtn" aria-label="Record" title="Record the screen, then read the recording"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5" fill="currentColor"/></svg></button>
   <button class="side" id="copyBtn" aria-label="Copy text" title="Copy text"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></svg></button>
 </div></div>
@@ -204,13 +208,13 @@ function restoreState() {
   const s = safeStore(() => JSON.parse(localStorage.getItem(STORE) || 'null'));
   if (s && s.v === 2 && Array.isArray(s.frames) && s.frames.length) {
     restoring = true; s.frames.forEach(feed); restoring = false;
-    if (S.id) $('note').innerHTML = '<span class="warn">Restored your earlier scan of this stream. Use the menu, then Reset, to start over.</span>';
+    if (S.id) $('note').innerHTML = '<span class="warn">Restored your earlier scan of this stream. Tap Reset to start over.</span>';
     return;
   }
   if (!s || !s.id || !Array.isArray(s.parts) || !s.parts.length) return;
   S.id = s.id; S.total = s.total; S.crc = s.crc; S.name = s.name; S.parts = new Map(s.parts);
   render();
-  $('note').innerHTML = '<span class="warn">Restored your earlier scan of this stream. Use the menu, then Reset, to start over.</span>';
+  $('note').innerHTML = '<span class="warn">Restored your earlier scan of this stream. Tap Reset to start over.</span>';
   if (S.parts.size === S.total) finish();
 }
 
@@ -624,6 +628,16 @@ $('copyBtn').onclick = async () => {
   setTimeout(() => { ri.textContent = keep; }, 2500);
 };
 $('resetBtn').onclick = () => { resetState(); $('more').hidden = true; };
+let armTimer = 0;
+function disarmReset() { clearTimeout(armTimer); $('dockReset').classList.remove('arm'); $('dockReset').lastElementChild.textContent = 'Reset'; }
+$('dockReset').onclick = () => {
+  const mid = !S.done && !failed && document.body.classList.contains('hasdata');
+  if (mid && !$('dockReset').classList.contains('arm')) {
+    $('dockReset').classList.add('arm'); $('dockReset').lastElementChild.textContent = 'Tap again';
+    armTimer = setTimeout(disarmReset, 3000); return;
+  }
+  disarmReset(); resetState(); $('more').hidden = true;
+};
 $('doneAgain').onclick = resetState;
 $('againBtn').onclick = resetState;
 $('moreBtn').onclick = () => { $('more').hidden = !$('more').hidden; };
