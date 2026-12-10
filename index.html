@@ -132,8 +132,8 @@ body[data-mode=done] #copyBtn{display:inline-flex}
   <div id="resultMsg"></div>
   <div class="dim small" id="resultInfo"></div>
   <div id="handoff">
-    <div id="dragFile" draggable="true">Drag file into an AI chat</div>
     <button type="button" id="shareBtn" hidden>Share file…</button>
+    <div id="dragFile" draggable="true">Drag file into an AI chat</div>
     <div class="dim small" id="shareNote" role="status"></div>
   </div>
   <details id="textWrap" style="display:none"><summary>Show the text</summary><textarea id="textOut" readonly spellcheck="false"></textarea></details>
@@ -648,17 +648,12 @@ function fileType(name) {
   return Object.hasOwn(types, ext) ? types[ext] : 'application/octet-stream';
 }
 
-let dragUrl = null, shareAsText = false;
+let dragUrl = null;
 function showHandoff() {
   const button = $('shareBtn');
-  const canShareFile = typeof navigator.share === 'function' && navigator.canShare?.({files: [S.blob]});
-  shareAsText = !canShareFile && !!S.text && typeof navigator.share === 'function' &&
-    (!navigator.canShare || navigator.canShare({text: S.text}));
-  button.hidden = !(canShareFile || shareAsText);
-  button.textContent = shareAsText ? 'Share text…' : 'Share file…';
-  $('dragFile').textContent = S.text ? 'Drag file or text into an AI chat' : 'Drag file into an AI chat';
-  $('shareNote').textContent = button.hidden ? 'If only the filename appears in chat, use Download to attach the file.' :
-    shareAsText ? 'Choose an AI app to share the text contents.' : 'If the drop shows only a filename, use Share file and choose an AI app.';
+  button.hidden = !(typeof navigator.share === 'function' && navigator.canShare?.({files: [S.blob]}));
+  $('shareNote').textContent = button.hidden ? 'If the drop does not attach the file, use Download to attach it manually.' :
+    'Tap Share file and choose an AI app that accepts this attachment.';
 }
 $('dragFile').ondragstart = event => {
   if (!S.done || !S.blob || !event.dataTransfer) { event.preventDefault(); return; }
@@ -669,7 +664,6 @@ $('dragFile').ondragstart = event => {
     data.items.add(file);
     if (!dragUrl) dragUrl = URL.createObjectURL(file);
     data.setData('DownloadURL', file.type + ':' + file.name.replace(/[:/\\]/g, '_') + ':' + dragUrl);
-    if (S.text) data.setData('text/plain', S.text);
   } catch (e) {
     if (!data.files.length) {
       event.preventDefault();
@@ -682,7 +676,7 @@ $('shareBtn').onclick = async () => {
   if (!S.done || !file || button.hidden || button.disabled) return;
   button.disabled = true;
   try {
-    await navigator.share(shareAsText ? {text: S.text} : {files: [file]});
+    await navigator.share({files: [file]});
   } catch (e) {
     if (file === S.blob && e.name !== 'AbortError') $('shareNote').textContent = 'Sharing failed. Try again or use Download.';
   } finally {
