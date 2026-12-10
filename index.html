@@ -50,6 +50,12 @@ body[data-mode=fail] #resultCard{border-color:var(--bad);background:linear-gradi
 #resultMsg .t{font-size:22px;font-weight:600;line-height:1.2}
 #resultMsg .n{margin-top:4px;font-size:16px}
 #resultInfo{margin-top:4px}
+#handoff{display:none;margin-top:14px}
+body[data-mode=done] #handoff{display:block}
+#dragFile{padding:12px;border:1px dashed var(--dim);border-radius:10px;cursor:grab;user-select:none}
+#dragFile:active{cursor:grabbing}
+#shareBtn{margin:8px 0;background:var(--ok);color:#04150d;font-weight:600}
+#shareBtn[hidden]{display:none}
 #textWrap{margin-top:12px}
 #textOut{width:100%;min-height:100px;max-height:40vh;background:#0f1115;color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:10px;font:13px/1.4 ui-monospace,Consolas,monospace}
 details summary{cursor:pointer;color:var(--dim);min-height:32px}
@@ -125,6 +131,11 @@ body[data-mode=done] #copyBtn{display:inline-flex}
 <div class="card" id="resultCard">
   <div id="resultMsg"></div>
   <div class="dim small" id="resultInfo"></div>
+  <div id="handoff">
+    <div id="dragFile" draggable="true">Drag file into an AI chat</div>
+    <button type="button" id="shareBtn" hidden>Share file…</button>
+    <div class="dim small" id="shareNote" role="status"></div>
+  </div>
   <details id="textWrap" style="display:none"><summary>Show the text</summary><textarea id="textOut" readonly spellcheck="false"></textarea></details>
   <div id="pcSend"></div>
   <button class="quiet" id="doneAgain" style="margin-top:8px">Scan another</button>
@@ -219,6 +230,9 @@ function restoreState() {
 }
 
 function resetState() {
+  if (dragUrl) URL.revokeObjectURL(dragUrl);
+  dragUrl = null;
+  $('shareBtn').hidden = true; $('shareBtn').disabled = false; $('shareNote').textContent = '';
   S.id = null; S.total = 0; S.crc = ''; S.name = ''; S.parts = new Map(); S.done = false; S.blob = null; S.text = null;
   S.v = 1; S.clen = 0; S.chunk = 0; S.rows = new Map(); S.seen = new Set(); S.frames = [];
   F.id = null; F.count = 0; F.frame = null; failed = false; $('note').innerHTML = '';
@@ -516,7 +530,7 @@ async function restoreOffice(data) {
 }
 
 async function finish() {
-  const card = $('resultCard'), msg = $('resultMsg'), info = $('resultInfo');
+  const parts = S.parts, msg = $('resultMsg'), info = $('resultInfo');
   $('copyBtn').style.display = 'none'; $('textWrap').style.display = 'none'; info.textContent = ''; failed = false;
   try {
     let comp;
@@ -528,6 +542,7 @@ async function finish() {
       comp = new Uint8Array(n); let o = 0; chunks.forEach(c => { comp.set(c, o); o += c.length; });
     }
     const raw = await decompress(comp);
+    if (parts !== S.parts) return; // a reset or stream switch while rebuilding
     const got = crc32(raw);
     if (got !== S.crc) {
       msg.innerHTML = '<div class="t bad">Checksum mismatch</div><div class="n">Expected ' + S.crc + ', got ' + got + '. Do not trust this file. Scan again.</div>';
@@ -535,9 +550,11 @@ async function finish() {
       return;
     }
     const file = await restoreOffice(raw);
+    if (parts !== S.parts) return;
     S.fileCrc = file === raw ? S.crc : crc32(file);          // the PC inbox checks the file it is given
+    const name = S.name || 'file.bin';
+    S.blob = new File([file], name, { type: fileType(name) });
     S.done = true;
-    S.blob = new Blob([file], { type: 'application/octet-stream' });
     $('dlBtn').style.display = ''; $('dlBtn').querySelector('span').textContent = 'Download';
     msg.innerHTML = '<div class="t good">\u2713 Received and checked</div><div class="n">' + escapeHtml(S.name) + '</div>';
     info.textContent = fmtBytes(file.length) + ' \u00b7 ' + S.total + ' frames';
@@ -549,6 +566,7 @@ async function finish() {
       $('copyBtn').style.display = '';
       $('textOut').value = S.text; $('textWrap').style.display = '';
     }
+    showHandoff();
     if (navigator.vibrate && !restoring) navigator.vibrate([60, 40, 60]);
     $('pcSend').innerHTML = ''; pcShowStatus();
     if (pcGet() && !restoring) sendToPc();
@@ -558,6 +576,7 @@ async function finish() {
     setMode();
     try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { /* ignore */ }
   } catch (e) {
+    if (parts !== S.parts) return;
     msg.innerHTML = '<div class="t bad">Could not rebuild the file</div><div class="n">' + escapeHtml(String(e)) + '. Scan again.</div>';
     failed = true; setMode();
   }
@@ -614,7 +633,63 @@ function render() {
 let flashT = 0;
 function flash() { const f = $('flash'); f.style.opacity = 1; clearTimeout(flashT); flashT = setTimeout(() => f.style.opacity = 0, 120); if (navigator.vibrate) navigator.vibrate(8); }
 
-$('dlBtn').onclick = () => { if (!S.blob) return; const a = document.createElement('a'); a.href = URL.createObjectURL(S.blob); a.download = S.name || 'file.bin'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 30000); };
+function fileType(name) {
+  const ext = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+  const types = {
+    txt: 'text/plain', md: 'text/markdown', csv: 'text/csv', json: 'application/json',
+    html: 'text/html', pdf: 'application/pdf', zip: 'application/zip', gz: 'application/gzip',
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    odt: 'application/vnd.oasis.opendocument.text', ods: 'application/vnd.oasis.opendocument.spreadsheet',
+    odp: 'application/vnd.oasis.opendocument.presentation'
+  };
+  return Object.hasOwn(types, ext) ? types[ext] : 'application/octet-stream';
+}
+
+let dragUrl = null, shareAsText = false;
+function showHandoff() {
+  const button = $('shareBtn');
+  const canShareFile = typeof navigator.share === 'function' && navigator.canShare?.({files: [S.blob]});
+  shareAsText = !canShareFile && !!S.text && typeof navigator.share === 'function' &&
+    (!navigator.canShare || navigator.canShare({text: S.text}));
+  button.hidden = !(canShareFile || shareAsText);
+  button.textContent = shareAsText ? 'Share text…' : 'Share file…';
+  $('dragFile').textContent = S.text ? 'Drag file or text into an AI chat' : 'Drag file into an AI chat';
+  $('shareNote').textContent = button.hidden ? 'If only the filename appears in chat, use Download to attach the file.' :
+    shareAsText ? 'Choose an AI app to share the text contents.' : 'If the drop shows only a filename, use Share file and choose an AI app.';
+}
+$('dragFile').ondragstart = event => {
+  if (!S.done || !S.blob || !event.dataTransfer) { event.preventDefault(); return; }
+  const data = event.dataTransfer, file = S.blob;
+  data.effectAllowed = 'copy';
+  // The file item serves web drop zones. Chromium also supports promised files for desktop apps.
+  try {
+    data.items.add(file);
+    if (!dragUrl) dragUrl = URL.createObjectURL(file);
+    data.setData('DownloadURL', file.type + ':' + file.name.replace(/[:/\\]/g, '_') + ':' + dragUrl);
+    if (S.text) data.setData('text/plain', S.text);
+  } catch (e) {
+    if (!data.files.length) {
+      event.preventDefault();
+      $('shareNote').textContent = 'This browser could not start the file drag. Use a sharing option or Download.';
+    }
+  }
+};
+$('shareBtn').onclick = async () => {
+  const file = S.blob, button = $('shareBtn');
+  if (!S.done || !file || button.hidden || button.disabled) return;
+  button.disabled = true;
+  try {
+    await navigator.share(shareAsText ? {text: S.text} : {files: [file]});
+  } catch (e) {
+    if (file === S.blob && e.name !== 'AbortError') $('shareNote').textContent = 'Sharing failed. Try again or use Download.';
+  } finally {
+    if (file === S.blob) button.disabled = false;
+  }
+};
+$('dlBtn').onclick = () => { if (!S.blob) return; const a = document.createElement('a'); a.href = URL.createObjectURL(S.blob); a.download = S.blob.name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 30000); };
 $('copyBtn').onclick = async () => {
   let ok = false;
   try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(S.text); ok = true; } } catch (e) { ok = false; }
